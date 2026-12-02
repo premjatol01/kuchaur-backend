@@ -10,9 +10,9 @@ router.get('/whatsapp', (req, res) => {
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
 
-  const expectedToken = process.env.WHATSAPP_VERIFY_TOKEN || 'tablly_webhook_secret_2026';
+  const expectedToken = process.env.WHATSAPP_VERIFY_TOKEN || 'kuchaur_webhook_secret_2026';
 
-  if (mode === 'subscribe' && (token === expectedToken || token === 'tablly_webhook_secret_2026')) {
+  if (mode === 'subscribe' && (token === expectedToken || token === 'kuchaur_webhook_secret_2026')) {
     console.log('[WhatsApp Webhook] Handshake verified successfully with Meta!');
     return res.status(200).send(challenge);
   }

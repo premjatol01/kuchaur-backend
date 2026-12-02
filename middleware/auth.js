@@ -26,11 +26,11 @@ const protect = async (req, res, next) => {
     // Verify token with fallback between header and cookie if both are present
     let decoded;
     try {
-      decoded = jwt.verify(token, process.env.JWT_SECRET || 'tablly_super_secret_key_2026');
+      decoded = jwt.verify(token, process.env.JWT_SECRET || 'kuchaur_super_secret_key_2026');
     } catch (tokenErr) {
       // If header token failed and an alternative cookie exists, attempt verifying the cookie
       if (req.cookies?.jwt && token !== req.cookies.jwt) {
-        decoded = jwt.verify(req.cookies.jwt, process.env.JWT_SECRET || 'tablly_super_secret_key_2026');
+        decoded = jwt.verify(req.cookies.jwt, process.env.JWT_SECRET || 'kuchaur_super_secret_key_2026');
       } else {
         throw tokenErr;
       }

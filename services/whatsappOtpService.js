@@ -20,7 +20,7 @@ async function sendWhatsAppOtp(mobile, otpCode) {
 
   const phoneId = process.env.WHATSAPP_PHONE_NUMBER_ID;
   const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
-  const templateName = process.env.WHATSAPP_TEMPLATE_NAME || 'tablly_otp';
+  const templateName = process.env.WHATSAPP_TEMPLATE_NAME || 'kuchaur_otp';
 
   // Development mode flag:
   // Enabled if OTP_DEV_MODE is 'true', WHATSAPP_ACCESS_TOKEN is 'mock' or missing, or NODE_ENV !== 'production'
