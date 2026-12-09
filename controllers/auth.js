@@ -16,7 +16,7 @@ const {
 // @access  Public
 const loginUser = async (req, res) => {
   try {
-    const { email, password, rememberMe } = req.body;
+    const { email, password, rememberMe, portal } = req.body;
 
     if (!email || !password) {
       return res.status(400).json({ success: false, message: 'Please provide email and password' });
@@ -31,6 +31,20 @@ const loginUser = async (req, res) => {
         return res.status(403).json({ success: false, message: 'Your account is inactive. Please contact administrator.' });
       }
 
+      if (portal === 'restaurant_admin' && user.role !== 'restaurant_admin') {
+        return res.status(403).json({
+          success: false,
+          message: 'Authentication failed: Super Admin or non-restaurant accounts cannot log in from the Restaurant Partner portal.',
+        });
+      }
+
+      if (portal === 'super_admin' && user.role !== 'super_admin') {
+        return res.status(403).json({
+          success: false,
+          message: 'Authentication failed: Super Admin credentials are required.',
+        });
+      }
+
       // If restaurant admin, verify associated restaurant is active as well
       if (user.role === 'restaurant_admin' && user.restaurantId) {
         const restro = await Restaurant.findById(user.restaurantId).select('status');
@@ -39,27 +53,31 @@ const loginUser = async (req, res) => {
         }
       }
 
-      // Check if this user is a registered staff member
-      const Staff = require('../models/Staff');
-      const staffDoc = await Staff.findOne({
-        email: user.email.toLowerCase(),
-        restaurantId: user.restaurantId,
-      });
-
-      let roleId = 'admin';
-      let roleName = 'Restaurant Admin';
+      let roleId = user.role === 'super_admin' ? 'super_admin' : 'admin';
+      let roleName = user.role === 'super_admin' ? 'Super Admin' : 'Restaurant Admin';
       let permissions = [];
-      let isOwner = true;
+      let isOwner = user.role === 'restaurant_admin';
       let isStaff = false;
+      let displayName = user.name;
 
-      if (staffDoc) {
-        roleId = staffDoc.roleId || 'manager';
-        roleName = staffDoc.roleName || 'Floor Manager';
-        permissions = staffDoc.permissions || [];
-        isOwner = Boolean(staffDoc.isOwner);
-        isStaff = !staffDoc.isOwner;
-        staffDoc.lastLoginAt = new Date();
-        await staffDoc.save();
+      if (user.role === 'restaurant_admin') {
+        // Check if this user is a registered staff member
+        const Staff = require('../models/Staff');
+        const staffDoc = await Staff.findOne({
+          email: user.email.toLowerCase(),
+          restaurantId: user.restaurantId,
+        });
+
+        if (staffDoc) {
+          roleId = staffDoc.roleId || 'manager';
+          roleName = staffDoc.roleName || 'Floor Manager';
+          permissions = staffDoc.permissions || [];
+          isOwner = Boolean(staffDoc.isOwner);
+          isStaff = !staffDoc.isOwner;
+          displayName = staffDoc.name || user.name;
+          staffDoc.lastLoginAt = new Date();
+          await staffDoc.save();
+        }
       }
 
       const extraClaims = {
@@ -68,7 +86,7 @@ const loginUser = async (req, res) => {
         permissions,
         isOwner,
         isStaff,
-        name: staffDoc?.name || user.name,
+        name: displayName,
         email: user.email,
       };
 
@@ -87,7 +105,7 @@ const loginUser = async (req, res) => {
         data: {
           user: {
             _id: user._id,
-            name: staffDoc?.name || user.name,
+            name: displayName,
             email: user.email,
             role: user.role,
             roleId,
