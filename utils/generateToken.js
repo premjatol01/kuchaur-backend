@@ -25,7 +25,7 @@ const generateAccessToken = (userId, role, restaurantId, expiresIn = '12h', extr
  * @param {string} restaurantId
  * @param {string} expiresIn
  */
-const generateRefreshToken = (userId, role, restaurantId, expiresIn = '30d') => {
+const generateRefreshToken = (userId, role, restaurantId, expiresIn = '365d') => {
   return jwt.sign(
     { userId, role, restaurantId, tokenType: 'refresh' },
     JWT_REFRESH_SECRET,
@@ -36,30 +36,30 @@ const generateRefreshToken = (userId, role, restaurantId, expiresIn = '30d') => 
 /**
  * Set HTTP cookies and return tokens based on role and rememberMe flag.
  * For Restaurant Admin / Staff:
- *   - rememberMe === true: 1-hour access token + 30-day refresh token
- *   - rememberMe === false: 12-hour access token ONLY (no refresh token)
+ *   - rememberMe === true: 1-hour access token + 365-day rolling refresh token
+ *   - rememberMe === false: 1-day (24h) access token ONLY (no refresh token)
  * For other roles:
  *   - Default 1-day access token
  */
 const setAuthCookiesAndTokens = (res, user, rememberMe = false, extraClaims = {}) => {
   const isRestroAdmin = user.role === 'restaurant_admin' || user.role === 'staff';
-  const isProd = process.env.NODE_ENV !== 'development';
+  const isProd = process.env.NODE_ENV === 'production';
 
   let accessToken;
   let refreshToken = null;
 
   if (isRestroAdmin) {
     if (rememberMe) {
-      // Remember Me checked: short-lived access token + long-lived refresh token
+      // Remember Me checked: 1-hour access token + 365-day refresh token
       accessToken = generateAccessToken(user._id, user.role, user.restaurantId, '1h', extraClaims);
-      refreshToken = generateRefreshToken(user._id, user.role, user.restaurantId, '30d');
+      refreshToken = generateRefreshToken(user._id, user.role, user.restaurantId, '365d');
 
-      // Set refresh token cookie (30 days)
+      // Set refresh token cookie (365 days)
       res.cookie('refreshToken', refreshToken, {
         httpOnly: true,
         secure: isProd,
         sameSite: 'lax',
-        maxAge: 30 * 24 * 60 * 60 * 1000, // 30 days
+        maxAge: 365 * 24 * 60 * 60 * 1000,
       });
 
       // Set access token cookie (1 hour)
@@ -67,24 +67,26 @@ const setAuthCookiesAndTokens = (res, user, rememberMe = false, extraClaims = {}
         httpOnly: true,
         secure: isProd,
         sameSite: 'lax',
-        maxAge: 1 * 60 * 60 * 1000, // 1 hour
+        maxAge: 1 * 60 * 60 * 1000,
       });
     } else {
-      // Remember Me NOT checked: Access token expires strictly in 12 hours
-      accessToken = generateAccessToken(user._id, user.role, user.restaurantId, '12h', extraClaims);
+      // Remember Me NOT checked: Access token expires strictly in 1 day (24 hours)
+      accessToken = generateAccessToken(user._id, user.role, user.restaurantId, '1d', extraClaims);
 
       // Clear any prior refresh token cookie
       res.cookie('refreshToken', '', {
         httpOnly: true,
+        secure: isProd,
+        sameSite: 'lax',
         expires: new Date(0),
       });
 
-      // Set access token cookie (12 hours)
+      // Set access token cookie (1 day / 24 hours)
       res.cookie('jwt', accessToken, {
         httpOnly: true,
         secure: isProd,
         sameSite: 'lax',
-        maxAge: 12 * 60 * 60 * 1000, // 12 hours
+        maxAge: 24 * 60 * 60 * 1000,
       });
     }
   } else {

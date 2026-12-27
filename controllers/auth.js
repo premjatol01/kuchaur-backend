@@ -11,6 +11,140 @@ const {
   JWT_REFRESH_SECRET
 } = require('../utils/generateToken');
 
+const ROLE_COOKIE_MAX_AGE_MS = 60 * 60 * 1000;
+const REFRESH_COOKIE_MAX_AGE_MS = 365 * 24 * 60 * 60 * 1000;
+const ROLLING_REFRESH_THRESHOLD_SEC = 180 * 24 * 60 * 60; // renew refresh token if < 180 days remain
+
+/**
+ * Resolve role, permissions, and owner/staff claims consistently across login,
+ * token refresh, and session restore endpoints.
+ */
+async function resolveRestaurantClaims(user, { updateLastLogin = false } = {}) {
+  let roleId = user.role === 'super_admin' ? 'super_admin' : 'admin';
+  let roleName = user.role === 'super_admin' ? 'Super Admin' : 'Restaurant Admin';
+  let permissions = [];
+  let isOwner = user.role === 'restaurant_admin';
+  let isStaff = false;
+  let displayName = user.name;
+
+  if (user.role === 'restaurant_admin') {
+    const Staff = require('../models/Staff');
+    const staffDoc = await Staff.findOne({
+      email: user.email.toLowerCase(),
+      restaurantId: user.restaurantId,
+      status: { $ne: 'deleted' },
+    });
+
+    if (staffDoc) {
+      roleId = staffDoc.roleId || 'manager';
+      roleName = staffDoc.roleName || 'Floor Manager';
+      permissions = staffDoc.permissions || [];
+      isOwner = Boolean(staffDoc.isOwner);
+      isStaff = !staffDoc.isOwner;
+      displayName = staffDoc.name || user.name;
+      if (updateLastLogin) {
+        staffDoc.lastLoginAt = new Date();
+        await staffDoc.save();
+      }
+    }
+  }
+
+  return {
+    displayName,
+    extraClaims: {
+      roleId,
+      roleName,
+      permissions,
+      isOwner,
+      isStaff,
+      name: displayName,
+      email: user.email,
+    },
+  };
+}
+
+/**
+ * Verify a refresh token and issue a fresh 1h access token (and roll the 365d
+ * refresh token when it approaches half-life so "Remember me" stays continuous).
+ */
+async function issueSessionFromRefreshToken(res, token) {
+  let decoded;
+  try {
+    decoded = jwt.verify(token, JWT_REFRESH_SECRET);
+  } catch {
+    return { errorStatus: 401, message: 'Invalid or expired refresh token' };
+  }
+
+  if (decoded.tokenType && decoded.tokenType !== 'refresh') {
+    return { errorStatus: 401, message: 'Invalid token type' };
+  }
+
+  const user = await User.findById(decoded.userId).select('-password');
+  if (!user) {
+    return { errorStatus: 401, message: 'User not found' };
+  }
+  if (user.status !== 'active') {
+    return { errorStatus: 403, message: 'Your account is inactive. Please contact administrator.' };
+  }
+  if (user.role !== 'restaurant_admin') {
+    return { errorStatus: 403, message: 'Refresh token only supported for restaurant admin' };
+  }
+  if (user.restaurantId) {
+    const restro = await Restaurant.findById(user.restaurantId).select('status');
+    if (restro && restro.status !== 'active') {
+      return { errorStatus: 403, message: 'Your restaurant account is inactive. Please contact administrator.' };
+    }
+  }
+  if (!user.refreshToken || user.refreshToken !== token) {
+    return { errorStatus: 401, message: 'Refresh token has been revoked' };
+  }
+
+  const { displayName, extraClaims } = await resolveRestaurantClaims(user);
+  const newAccessToken = generateAccessToken(user._id, user.role, user.restaurantId, '1h', extraClaims);
+  const isProd = process.env.NODE_ENV === 'production';
+
+  res.cookie('jwt', newAccessToken, {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: 'lax',
+    maxAge: ROLE_COOKIE_MAX_AGE_MS,
+  });
+
+  // Roll refresh token if less than 180 days remain so continuous sessions never hit a cliff
+  let activeRefreshToken = token;
+  const secondsRemaining = (decoded.exp || 0) - Math.floor(Date.now() / 1000);
+  if (secondsRemaining < ROLLING_REFRESH_THRESHOLD_SEC) {
+    activeRefreshToken = generateRefreshToken(user._id, user.role, user.restaurantId, '365d');
+    user.refreshToken = activeRefreshToken;
+    await user.save();
+
+    res.cookie('refreshToken', activeRefreshToken, {
+      httpOnly: true,
+      secure: isProd,
+      sameSite: 'lax',
+      maxAge: REFRESH_COOKIE_MAX_AGE_MS,
+    });
+  }
+
+  return {
+    token: newAccessToken,
+    refreshToken: activeRefreshToken,
+    rememberMe: true,
+    user: {
+      _id: user._id,
+      name: displayName,
+      email: user.email,
+      role: user.role,
+      restaurantId: user.restaurantId,
+      roleId: extraClaims.roleId,
+      roleName: extraClaims.roleName,
+      permissions: extraClaims.permissions,
+      isStaff: extraClaims.isStaff,
+      isOwner: extraClaims.isOwner,
+    },
+  };
+}
+
 // @desc    Auth user (login) & get token
 // @route   POST /api/auth/login
 // @access  Public
@@ -53,42 +187,7 @@ const loginUser = async (req, res) => {
         }
       }
 
-      let roleId = user.role === 'super_admin' ? 'super_admin' : 'admin';
-      let roleName = user.role === 'super_admin' ? 'Super Admin' : 'Restaurant Admin';
-      let permissions = [];
-      let isOwner = user.role === 'restaurant_admin';
-      let isStaff = false;
-      let displayName = user.name;
-
-      if (user.role === 'restaurant_admin') {
-        // Check if this user is a registered staff member
-        const Staff = require('../models/Staff');
-        const staffDoc = await Staff.findOne({
-          email: user.email.toLowerCase(),
-          restaurantId: user.restaurantId,
-        });
-
-        if (staffDoc) {
-          roleId = staffDoc.roleId || 'manager';
-          roleName = staffDoc.roleName || 'Floor Manager';
-          permissions = staffDoc.permissions || [];
-          isOwner = Boolean(staffDoc.isOwner);
-          isStaff = !staffDoc.isOwner;
-          displayName = staffDoc.name || user.name;
-          staffDoc.lastLoginAt = new Date();
-          await staffDoc.save();
-        }
-      }
-
-      const extraClaims = {
-        roleId,
-        roleName,
-        permissions,
-        isOwner,
-        isStaff,
-        name: displayName,
-        email: user.email,
-      };
+      const { displayName, extraClaims } = await resolveRestaurantClaims(user, { updateLastLogin: true });
 
       const isRemember = Boolean(rememberMe);
       const { accessToken, refreshToken } = setAuthCookiesAndTokens(res, user, isRemember, extraClaims);
@@ -108,11 +207,11 @@ const loginUser = async (req, res) => {
             name: displayName,
             email: user.email,
             role: user.role,
-            roleId,
-            roleName,
-            permissions,
-            isOwner,
-            isStaff,
+            roleId: extraClaims.roleId,
+            roleName: extraClaims.roleName,
+            permissions: extraClaims.permissions,
+            isOwner: extraClaims.isOwner,
+            isStaff: extraClaims.isStaff,
             restaurantId: user.restaurantId,
           },
           token: accessToken,
@@ -189,106 +288,101 @@ const refreshTokenHandler = async (req, res) => {
       return res.status(401).json({ success: false, message: 'No refresh token provided' });
     }
 
-    // Verify refresh token signature & expiration
-    let decoded;
-    try {
-      decoded = jwt.verify(token, JWT_REFRESH_SECRET);
-    } catch (err) {
-      return res.status(401).json({ success: false, message: 'Invalid or expired refresh token' });
-    }
-
-    if (decoded.tokenType && decoded.tokenType !== 'refresh') {
-      return res.status(401).json({ success: false, message: 'Invalid token type' });
-    }
-
-    // Find user
-    const user = await User.findById(decoded.userId).select('-password');
-    if (!user) {
-      return res.status(401).json({ success: false, message: 'User not found' });
-    }
-
-    // Check if account is active
-    if (user.status !== 'active') {
-      return res.status(403).json({ success: false, message: 'Your account is inactive. Please contact administrator.' });
-    }
-
-    // Enforce role restriction
-    if (user.role !== 'restaurant_admin') {
-      return res.status(403).json({ success: false, message: 'Refresh token only supported for restaurant admin' });
-    }
-
-    // Check restaurant status
-    if (user.restaurantId) {
-      const restro = await Restaurant.findById(user.restaurantId).select('status');
-      if (restro && restro.status !== 'active') {
-        return res.status(403).json({ success: false, message: 'Your restaurant account is inactive. Please contact administrator.' });
-      }
-    }
-
-    // Verify stored refresh token has not been revoked (e.g. via logout)
-    if (user.refreshToken && user.refreshToken !== token) {
-      return res.status(401).json({ success: false, message: 'Refresh token has been revoked' });
-    }
-
-    // Fetch staff profile if this user is a staff member
-    let extraClaims = {
-      isStaff: false,
-      isOwner: true,
-      roleId: 'admin',
-      roleName: 'Restaurant Admin',
-      permissions: []
-    };
-
-    try {
-      const Staff = require('../models/Staff');
-      const staffDoc = await Staff.findOne({
-        email: user.email.toLowerCase(),
-        restaurantId: user.restaurantId,
-        status: { $ne: 'deleted' }
+    const sessionResult = await issueSessionFromRefreshToken(res, token);
+    if (sessionResult.errorStatus) {
+      return res.status(sessionResult.errorStatus).json({
+        success: false,
+        message: sessionResult.message,
       });
-
-      if (staffDoc) {
-        extraClaims = {
-          isStaff: true,
-          isOwner: false,
-          roleId: staffDoc.roleId,
-          roleName: staffDoc.roleName,
-          permissions: staffDoc.permissions || []
-        };
-      }
-    } catch (errStaff) {
-      console.error('Error attaching staff claims in refresh-token:', errStaff.message);
     }
-
-    // Generate fresh access token (1 hour)
-    const newAccessToken = generateAccessToken(user._id, user.role, user.restaurantId, '1h', extraClaims);
-
-    // Update access cookie
-    res.cookie('jwt', newAccessToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV !== 'development',
-      sameSite: 'lax',
-      maxAge: 1 * 60 * 60 * 1000,
-    });
 
     return res.status(200).json({
       success: true,
       data: {
-        token: newAccessToken,
-        user: {
-          _id: user._id,
-          name: user.name,
-          email: user.email,
-          role: user.role,
-          restaurantId: user.restaurantId,
-          roleId: extraClaims.roleId,
-          roleName: extraClaims.roleName,
-          permissions: extraClaims.permissions,
-          isStaff: extraClaims.isStaff,
-          isOwner: extraClaims.isOwner
-        }
+        token: sessionResult.token,
+        refreshToken: sessionResult.refreshToken,
+        user: sessionResult.user,
       },
-      message: 'Token refreshed successfully'
+      message: 'Token refreshed successfully',
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// @desc    Restore active session (either valid access JWT or valid remembered refresh token)
+// @route   GET /api/auth/session
+// @access  Public
+const getSessionHandler = async (req, res) => {
+  try {
+    let accessToken = null;
+    if (req.headers.authorization?.startsWith('Bearer ')) {
+      accessToken = req.headers.authorization.split(' ')[1];
+    } else if (req.cookies?.jwt) {
+      accessToken = req.cookies.jwt;
+    }
+
+    if (accessToken) {
+      try {
+        const decoded = jwt.verify(accessToken, JWT_SECRET);
+        if (!decoded.tokenType || decoded.tokenType === 'access') {
+          const user = await User.findById(decoded.userId).select('-password');
+          if (user && user.status === 'active' && user.role === 'restaurant_admin') {
+            if (user.restaurantId) {
+              const restro = await Restaurant.findById(user.restaurantId).select('status');
+              if (restro && restro.status !== 'active') {
+                return res.status(403).json({
+                  success: false,
+                  message: 'Your restaurant account is inactive. Please contact administrator.',
+                });
+              }
+            }
+
+            const { displayName, extraClaims } = await resolveRestaurantClaims(user);
+            const rememberActive = Boolean(user.refreshToken);
+            return res.status(200).json({
+              success: true,
+              data: {
+                token: accessToken,
+                refreshToken: rememberActive ? user.refreshToken : undefined,
+                rememberMe: rememberActive,
+                user: {
+                  _id: user._id,
+                  name: displayName,
+                  email: user.email,
+                  role: user.role,
+                  restaurantId: user.restaurantId,
+                  roleId: extraClaims.roleId,
+                  roleName: extraClaims.roleName,
+                  permissions: extraClaims.permissions,
+                  isStaff: extraClaims.isStaff,
+                  isOwner: extraClaims.isOwner,
+                },
+              },
+            });
+          }
+        }
+      } catch {
+        // Access token missing/expired — fall through to refresh token check
+      }
+    }
+
+    const refreshToken = req.cookies?.refreshToken || req.headers['x-refresh-token'];
+    if (!refreshToken) {
+      return res.status(401).json({ success: false, message: 'No active session' });
+    }
+
+    const refreshed = await issueSessionFromRefreshToken(res, refreshToken);
+    if (refreshed.errorStatus) {
+      return res.status(refreshed.errorStatus).json({
+        success: false,
+        message: refreshed.message,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: refreshed,
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
@@ -301,23 +395,23 @@ const refreshTokenHandler = async (req, res) => {
 const logoutUser = async (req, res) => {
   try {
     let token = req.cookies?.jwt || (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.split(' ')[1] : null);
-    if (token) {
-      try {
-        const decoded = jwt.decode(token);
-        if (decoded?.userId) {
-          await User.findByIdAndUpdate(decoded.userId, { refreshToken: null });
-        }
-      } catch (e) {
-        // ignore
-      }
+    const refreshTok = req.cookies?.refreshToken || req.body?.refreshToken || null;
+    const decoded = token ? jwt.decode(token) : (refreshTok ? jwt.decode(refreshTok) : null);
+    if (decoded?.userId) {
+      await User.findByIdAndUpdate(decoded.userId, { refreshToken: null }).catch(() => {});
     }
 
+    const isProd = process.env.NODE_ENV === 'production';
     res.cookie('jwt', '', {
       httpOnly: true,
+      secure: isProd,
+      sameSite: 'lax',
       expires: new Date(0),
     });
     res.cookie('refreshToken', '', {
       httpOnly: true,
+      secure: isProd,
+      sameSite: 'lax',
       expires: new Date(0),
     });
 
@@ -609,6 +703,7 @@ module.exports = {
   setupPassword,
   loginUser,
   refreshTokenHandler,
+  getSessionHandler,
   registerSuperAdmin,
   logoutUser,
   forgotPassword,

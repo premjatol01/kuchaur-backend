@@ -4,6 +4,7 @@ const { protect } = require('../middleware/auth');
 const {
   loginUser,
   refreshTokenHandler,
+  getSessionHandler,
   registerSuperAdmin,
   logoutUser,
   setupPassword,
@@ -14,6 +15,7 @@ const {
 
 router.post('/login', loginUser);
 router.post('/refresh-token', refreshTokenHandler);
+router.get('/session', getSessionHandler);
 router.post('/setup-password', setupPassword);
 router.post('/register-super-admin', registerSuperAdmin);
 router.post('/logout', logoutUser);
