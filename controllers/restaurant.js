@@ -148,9 +148,21 @@ exports.createRestaurant = async (req, res) => {
       country
     };
 
-    // 1. Sanitize & Normalize Contact Information (strictly 10-digit phone, no country code)
-    const cleanRestaurantPhone = sanitizeMobile(data.phone || data.contact?.primaryPhone);
+    // 1. Sanitize & Validate Contact Information (strictly 10-digit phone, no country code)
+    const rawRestaurantPhone = data.phone || data.contact?.primaryPhone || '';
+    const cleanRestaurantPhone = sanitizeMobile(rawRestaurantPhone);
     const cleanRestaurantEmail = (data.email || data.contact?.email || '').trim().toLowerCase();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+    if (rawRestaurantPhone && cleanRestaurantPhone.length !== 10) {
+      return res.status(400).json({ success: false, message: 'Restaurant phone must be a valid 10-digit mobile number' });
+    }
+    if (cleanRestaurantEmail && !emailRegex.test(cleanRestaurantEmail)) {
+      return res.status(400).json({ success: false, message: 'Please enter a valid restaurant email address' });
+    }
+    if (country === 'India' && pincode && !/^\d{6}$/.test(pincode)) {
+      return res.status(400).json({ success: false, message: 'PIN code must be a valid 6-digit number' });
+    }
     
     data.phone = cleanRestaurantPhone;
     data.email = cleanRestaurantEmail;
@@ -196,6 +208,9 @@ exports.createRestaurant = async (req, res) => {
 
     if (!data.admin.name) {
       return res.status(400).json({ success: false, message: 'Admin name is required' });
+    }
+    if (!emailRegex.test(data.admin.email)) {
+      return res.status(400).json({ success: false, message: 'Please enter a valid admin email address' });
     }
 
     if (!data.admin.phone || data.admin.phone.length !== 10) {
