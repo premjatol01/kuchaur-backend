@@ -39,6 +39,11 @@ const offerSchema = new mongoose.Schema({
     trim: true,
     maxlength: [2000, 'Terms and conditions cannot exceed 2000 characters']
   },
+  image: {
+    type: String,
+    trim: true,
+    default: ''
+  },
   status: {
     type: String,
     enum: {

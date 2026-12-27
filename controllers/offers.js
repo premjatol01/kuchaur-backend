@@ -1,7 +1,28 @@
+const path = require('path');
+const fs = require('fs');
 const mongoose = require('mongoose');
 const Offer = require('../models/Offer');
 const Order = require('../models/Order');
 const Restaurant = require('../models/Restaurant');
+
+const saveOfferBase64Image = (dataUrl, restaurantId) => {
+  if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
+    return dataUrl;
+  }
+  const matches = dataUrl.match(/^data:image\/([a-zA-Z0-9+]+);base64,(.+)$/);
+  if (!matches || matches.length < 3) return dataUrl;
+  let ext = matches[1].toLowerCase();
+  if (ext === 'jpeg') ext = 'jpg';
+  if (ext === 'svg+xml') ext = 'svg';
+  const buffer = Buffer.from(matches[2], 'base64');
+  const uploadDir = path.join(__dirname, '../public/uploads/offers');
+  if (!fs.existsSync(uploadDir)) {
+    fs.mkdirSync(uploadDir, { recursive: true });
+  }
+  const filename = `${restaurantId || 'offer'}-${Date.now()}-${Math.round(Math.random() * 1e9)}.${ext}`;
+  fs.writeFileSync(path.join(uploadDir, filename), buffer);
+  return `/uploads/offers/${filename}`;
+};
 
 // Helper to resolve Restaurant ID from either ObjectId or subdomain
 async function resolveRestaurant(identifier) {
@@ -74,6 +95,7 @@ exports.createOffer = async (req, res) => {
       benefit,
       validity,
       terms,
+      image,
       status,
       previousOrderAmount,
       repeatWithinDays,
@@ -162,6 +184,7 @@ exports.createOffer = async (req, res) => {
         endDate: new Date(validity.endDate)
       },
       terms: terms || '',
+      image: image ? saveOfferBase64Image(image, restaurantId) : '',
       status: status || 'active',
       previousOrderAmount: type === 'repeat_order' ? Number(previousOrderAmount) : undefined,
       repeatWithinDays: type === 'repeat_order' ? Number(repeatWithinDays) : undefined,
@@ -205,6 +228,7 @@ exports.updateOffer = async (req, res) => {
       benefit,
       validity,
       terms,
+      image,
       status,
       previousOrderAmount,
       repeatWithinDays,
@@ -261,6 +285,7 @@ exports.updateOffer = async (req, res) => {
     }
 
     if (terms !== undefined) offer.terms = terms;
+    if (image !== undefined) offer.image = image ? saveOfferBase64Image(image, restaurantId) : '';
     if (status !== undefined) offer.status = status;
 
     // Specific fields based on type

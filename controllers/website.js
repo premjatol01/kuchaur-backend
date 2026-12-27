@@ -887,6 +887,12 @@ exports.updateSection = async (req, res) => {
       { new: true, upsert: true }
     );
 
+    if (sectionId === 'reviews' && content && content.googleReviewLink !== undefined) {
+      await Restaurant.findByIdAndUpdate(restaurantId, {
+        $set: { googleReviewLink: content.googleReviewLink || '' }
+      });
+    }
+
     // Mark config as having a draft
     await WebsiteConfig.findOneAndUpdate(
       { restaurantId },
