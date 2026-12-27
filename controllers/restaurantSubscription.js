@@ -1,5 +1,10 @@
 const Restaurant = require('../models/Restaurant');
 const Package = require('../models/Package');
+const {
+  BILLING_DURATIONS,
+  TRIAL_DURATION,
+  ensurePackagesSynced,
+} = require('../constants/packagesCatalog');
 const { sendNotification } = require('../utils/notificationHelper');
 const Subscription = require('../models/Subscription');
 const RenewalRequest = require('../models/RenewalRequest');
@@ -72,6 +77,8 @@ exports.getSubscriptionOverview = async (req, res) => {
       subscription.description = pkg.description;
     }
 
+    await ensurePackagesSynced();
+
     // Available Packages from database
     const packages = await Package.find({ status: 'active' }).sort({ price: 1, createdAt: 1 });
 
@@ -109,6 +116,8 @@ exports.getSubscriptionOverview = async (req, res) => {
         },
         subscription,
         packages,
+        durations: BILLING_DURATIONS,
+        trialDuration: TRIAL_DURATION,
         paymentConfig,
         hasPendingPayment: Boolean(pendingPayment),
         pendingPayment,

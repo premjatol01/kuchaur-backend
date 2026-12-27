@@ -300,7 +300,17 @@ exports.assignSubscription = async (req, res) => {
     const end = new Date(start);
     end.setDate(end.getDate() + durationDays);
 
-    const display = durationDisplay || (durationDays === 30 ? '1 Month (30 Days)' : durationDays === 180 ? '6 Months (180 Days)' : durationDays === 365 ? '12 Months / 1 Year' : `${durationDays} Days`);
+    const display =
+      durationDisplay ||
+      (durationDays === 30
+        ? '1 Month Free Trial (30 Days)'
+        : durationDays === 90
+        ? '3 Months (90 Days)'
+        : durationDays === 180
+        ? '6 Months (180 Days)'
+        : durationDays === 365
+        ? '12 Months (1 Year)'
+        : `${durationDays} Days`);
 
     // Invalidate previous active subscriptions for this restaurant
     await Subscription.updateMany(
