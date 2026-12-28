@@ -224,6 +224,14 @@ exports.createRestaurant = async (req, res) => {
       if (pkgDoc) {
         data.subscription.packageId = pkgDoc._id;
         data.subscription.packageName = pkgDoc.name;
+        const resolvedPrice = Number(data.subscription.price ?? pkgDoc.price ?? 0);
+        if (/trial/i.test(pkgDoc.name) || resolvedPrice === 0) {
+          data.hasUsedFreeTrial = true;
+          data.trialUsedAt = new Date();
+        } else if (resolvedPrice > 0) {
+          data.hasPaidHistory = true;
+          data.firstPaidAt = new Date();
+        }
       }
     }
     

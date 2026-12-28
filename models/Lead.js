@@ -83,6 +83,17 @@ const leadSchema = new mongoose.Schema({
     trim: true,
     maxlength: [2000, 'Notes cannot exceed 2000 characters']
   },
+  requestedPackage: {
+    type: String,
+    trim: true,
+    maxlength: [100, 'Requested package cannot exceed 100 characters']
+  },
+  requestedDuration: {
+    type: String,
+    trim: true,
+    maxlength: [50, 'Requested duration cannot exceed 50 characters']
+  },
+  trialRequested: { type: Boolean, default: false },
   convertedRestaurantId: { type: mongoose.Schema.Types.ObjectId, ref: 'Restaurant', default: null },
   activity: [{
     date: { type: Date, default: Date.now },

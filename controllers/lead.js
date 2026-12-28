@@ -1,5 +1,7 @@
 const Lead = require('../models/Lead');
+const Restaurant = require('../models/Restaurant');
 const { sendNotification } = require('../utils/notificationHelper');
+const { isFreeTrialPlan, computeTrialEligibility } = require('../utils/trialEligibility');
 
 // Get all leads with pagination, search, and filters
 exports.getLeads = async (req, res) => {
@@ -99,8 +101,71 @@ exports.getLead = async (req, res) => {
 // Create new lead
 exports.createLead = async (req, res) => {
   try {
-    const leadData = req.body;
-    
+    const leadData = { ...req.body };
+    const cleanPhone = String(leadData.phone || '').replace(/\D/g, '').slice(-10);
+    const cleanEmail = String(leadData.email || '').trim().toLowerCase();
+
+    const requestsFreeTrial = Boolean(
+      leadData.trialRequested ||
+        isFreeTrialPlan({
+          packageName: leadData.requestedPackage || '',
+          duration: leadData.requestedDuration || '',
+        }) ||
+        /free[_\s-]*trial|1\s*month\s*free\s*trial/i.test(String(leadData.notes || ''))
+    );
+
+    if (requestsFreeTrial && (cleanEmail || cleanPhone)) {
+      const restOr = [];
+      if (cleanEmail) {
+        restOr.push({ 'admin.email': cleanEmail }, { email: cleanEmail });
+      }
+      if (cleanPhone) {
+        restOr.push({ 'admin.phone': cleanPhone }, { phone: cleanPhone });
+      }
+
+      const existingRestaurant = restOr.length > 0 ? await Restaurant.findOne({ $or: restOr }) : null;
+      if (existingRestaurant) {
+        const eligibility = await computeTrialEligibility(existingRestaurant);
+        if (!eligibility.isEligible) {
+          return res.status(409).json({
+            success: false,
+            code: 'TRIAL_NOT_ELIGIBLE',
+            reason: eligibility.reason,
+            message:
+              'An account with this email or mobile number has already used its Free Trial or purchased a paid plan. Please sign in to your Restaurant Admin panel to choose or upgrade your plan.',
+          });
+        }
+      }
+
+      const leadOr = [];
+      if (cleanEmail) leadOr.push({ email: cleanEmail });
+      if (cleanPhone) leadOr.push({ phone: new RegExp(`${cleanPhone}$`) });
+      if (leadOr.length > 0) {
+        const priorTrialLead = await Lead.findOne({
+          $and: [
+            { $or: leadOr },
+            {
+              $or: [
+                { trialRequested: true },
+                { requestedPackage: /trial/i },
+                { notes: /Package:\s*(1\s*Month\s*Free\s*Trial|free_trial)/i },
+              ],
+            },
+          ],
+        });
+        if (priorTrialLead) {
+          return res.status(409).json({
+            success: false,
+            code: 'TRIAL_ALREADY_REQUESTED',
+            message:
+              'A 1-Month Free Trial request already exists for this email or mobile number. Our onboarding team will contact you shortly, or you can sign in if your account is active.',
+          });
+        }
+      }
+    }
+
+    leadData.trialRequested = requestsFreeTrial;
+
     // Add initial activity
     if (!leadData.activity || !leadData.activity.length) leadData.activity = [{
       date: new Date(),

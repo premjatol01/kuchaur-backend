@@ -92,6 +92,10 @@ const restaurantSchema = new mongoose.Schema({
     endDate: { type: Date },
     graceUntil: { type: Date, default: null }
   },
+  hasUsedFreeTrial: { type: Boolean, default: false },
+  trialUsedAt: { type: Date, default: null },
+  hasPaidHistory: { type: Boolean, default: false },
+  firstPaidAt: { type: Date, default: null },
   status: {
     type: String,
     enum: {

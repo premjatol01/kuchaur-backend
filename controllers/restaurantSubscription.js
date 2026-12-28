@@ -10,6 +10,7 @@ const Subscription = require('../models/Subscription');
 const RenewalRequest = require('../models/RenewalRequest');
 const SubscriptionTicket = require('../models/SubscriptionTicket');
 const PlatformSettings = require('../models/PlatformSettings');
+const { isFreeTrialPlan, computeTrialEligibility } = require('../utils/trialEligibility');
 
 const GRACE_WINDOW_HOURS = 72;
 
@@ -137,6 +138,7 @@ exports.getSubscriptionOverview = async (req, res) => {
 
     // Support Tickets
     const tickets = await SubscriptionTicket.find({ restaurantId }).sort({ createdAt: -1 });
+    const trialEligibility = await computeTrialEligibility(restaurant);
 
     res.status(200).json({
       success: true,
@@ -149,6 +151,7 @@ exports.getSubscriptionOverview = async (req, res) => {
           adminPhone: restaurant.admin?.phone || restaurant.contact?.phone || ''
         },
         subscription,
+        trialEligibility,
         packages,
         durations: BILLING_DURATIONS,
         trialDuration: TRIAL_DURATION,
@@ -189,20 +192,26 @@ exports.submitPaymentProof = async (req, res) => {
     } = req.body;
 
     const numAmount = Number(amount) || 0;
-    const isFreeTrial = numAmount === 0 || (packageName && packageName.toLowerCase().includes('free trial'));
+    const isFreeTrial = isFreeTrialPlan({ packageName, price: numAmount, duration });
+
+    // Prevent switching to another request while a paid verification is already pending
+    const pendingExisting = await RenewalRequest.findOne({ restaurantId, status: 'pending' });
+    if (pendingExisting) {
+      return res.status(400).json({
+        success: false,
+        message: 'A payment verification request is already pending. Super admin will review it shortly.'
+      });
+    }
 
     // --- INSTANT 1-MONTH FREE TRIAL ACTIVATION ---
     if (isFreeTrial) {
-      // Check if restaurant already has used trial before
-      const existingTrial = await Subscription.findOne({
-        restaurantId,
-        $or: [{ price: 0 }, { packageName: /free trial/i }]
-      });
-
-      if (existingTrial && restaurant.subscription?.packageName?.toLowerCase().includes('trial')) {
+      const eligibility = await computeTrialEligibility(restaurant);
+      if (!eligibility.isEligible) {
         return res.status(400).json({
           success: false,
-          message: 'Your restaurant has already activated the 1-Month Free Trial. Please select a paid plan to continue.'
+          code: 'TRIAL_NOT_ELIGIBLE',
+          reason: eligibility.reason,
+          message: eligibility.message
         });
       }
 
@@ -215,7 +224,7 @@ exports.submitPaymentProof = async (req, res) => {
       const endDate = new Date(now);
       endDate.setDate(endDate.getDate() + trialDays);
 
-      // Directly update restaurant subscription
+      // Directly update restaurant subscription and permanently mark one-time trial used
       restaurant.subscription = {
         packageId: pkg?._id || null,
         packageName: pkg?.name || '1 Month Free Trial',
@@ -224,8 +233,11 @@ exports.submitPaymentProof = async (req, res) => {
         price: 0,
         startDate: now,
         endDate: endDate,
-        status: 'active'
+        status: 'active',
+        graceUntil: null
       };
+      restaurant.hasUsedFreeTrial = true;
+      restaurant.trialUsedAt = restaurant.trialUsedAt || now;
       await restaurant.save();
 
       // Deactivate any old active subscription record
@@ -268,15 +280,6 @@ exports.submitPaymentProof = async (req, res) => {
 
     if (!req.file) {
       return res.status(400).json({ success: false, message: 'Please upload your payment screenshot.' });
-    }
-
-    // Check if another request is already pending review
-    const pendingExisting = await RenewalRequest.findOne({ restaurantId, status: 'pending' });
-    if (pendingExisting) {
-      return res.status(400).json({
-        success: false,
-        message: 'A payment verification request is already pending. Super admin will review it shortly.'
-      });
     }
 
     const screenshotUrl = req.file.fileUrl || `/uploads/subscription-proofs/${req.file.filename}`;

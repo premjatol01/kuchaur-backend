@@ -6,6 +6,7 @@ const RenewalRequest = require('../models/RenewalRequest');
 const SubscriptionTicket = require('../models/SubscriptionTicket');
 const PlatformSettings = require('../models/PlatformSettings');
 const { sendNotification } = require('../utils/notificationHelper');
+const { isFreeTrialPlan, computeTrialEligibility } = require('../utils/trialEligibility');
 
 // Helper to determine real-time status of a subscription
 function computeRealtimeStatus(sub) {
@@ -311,6 +312,20 @@ exports.assignSubscription = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Package not found' });
     }
 
+    const resolvedPrice = Number(price ?? pkg.price ?? 0);
+    const isTrialAssign = isFreeTrialPlan({ packageName: pkg.name, price: resolvedPrice, duration });
+    if (isTrialAssign) {
+      const eligibility = await computeTrialEligibility(restaurant);
+      if (!eligibility.isEligible) {
+        return res.status(400).json({
+          success: false,
+          code: 'TRIAL_NOT_ELIGIBLE',
+          reason: eligibility.reason,
+          message: eligibility.message
+        });
+      }
+    }
+
     const durationDays = Number(duration) || 30;
     const start = new Date(startDate);
     const end = new Date(start);
@@ -363,6 +378,13 @@ exports.assignSubscription = async (req, res) => {
       startDate: start,
       endDate: end
     };
+    if (isTrialAssign) {
+      restaurant.hasUsedFreeTrial = true;
+      restaurant.trialUsedAt = restaurant.trialUsedAt || start;
+    } else if (resolvedPrice > 0) {
+      restaurant.hasPaidHistory = true;
+      restaurant.firstPaidAt = restaurant.firstPaidAt || start;
+    }
     await restaurant.save();
 
     res.status(201).json({ 
@@ -455,20 +477,39 @@ exports.changePackage = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Target package not found' });
     }
 
+    // Sync Restaurant Document
+    const restaurant = await Restaurant.findById(subscription.restaurantId);
+    if (restaurant) {
+      const isTargetTrial = isFreeTrialPlan({ packageName: pkg.name, price: pkg.price });
+      if (isTargetTrial) {
+        const eligibility = await computeTrialEligibility(restaurant);
+        if (!eligibility.isEligible) {
+          return res.status(400).json({
+            success: false,
+            code: 'TRIAL_NOT_ELIGIBLE',
+            reason: eligibility.reason,
+            message: eligibility.message
+          });
+        }
+      }
+    }
+
     subscription.packageId = pkg._id;
     subscription.packageName = pkg.name;
     subscription.features = pkg.features || [];
     subscription.price = pkg.price || subscription.price || 0;
     await subscription.save();
 
-    // Sync Restaurant Document
-    const restaurant = await Restaurant.findById(subscription.restaurantId);
     if (restaurant) {
       if (!restaurant.subscription) restaurant.subscription = {};
       restaurant.subscription.packageId = pkg._id;
       restaurant.subscription.packageName = pkg.name;
       restaurant.subscription.package = pkg.name;
       restaurant.subscription.price = pkg.price || restaurant.subscription.price || 0;
+      if (Number(pkg.price || 0) > 0) {
+        restaurant.hasPaidHistory = true;
+        restaurant.firstPaidAt = restaurant.firstPaidAt || new Date();
+      }
       await restaurant.save();
     }
 
@@ -711,18 +752,26 @@ exports.reviewPaymentRequest = async (req, res) => {
       });
 
       // Update Restaurant document and clear temporary grace window
+      const confirmedPrice = Number(request.amount || pkg?.price || 0);
       restaurant.subscription = {
         packageId: pkg?._id || restaurant.subscription?.packageId,
         packageName: pkg?.name || request.planName,
         package: pkg?.name || request.planName,
         duration: String(durationDays),
         durationDisplay: display,
-        price: request.amount || pkg?.price || 0,
+        price: confirmedPrice,
         status: 'active',
         startDate: start,
         endDate: end,
         graceUntil: null
       };
+      if (isFreeTrialPlan({ packageName: pkg?.name || request.planName, price: confirmedPrice, duration: request.duration })) {
+        restaurant.hasUsedFreeTrial = true;
+        restaurant.trialUsedAt = restaurant.trialUsedAt || now;
+      } else if (confirmedPrice > 0) {
+        restaurant.hasPaidHistory = true;
+        restaurant.firstPaidAt = restaurant.firstPaidAt || now;
+      }
       await restaurant.save();
     } else if (finalStatus === 'rejected') {
       const restaurant = await Restaurant.findById(request.restaurantId);
