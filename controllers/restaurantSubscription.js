@@ -11,17 +11,31 @@ const RenewalRequest = require('../models/RenewalRequest');
 const SubscriptionTicket = require('../models/SubscriptionTicket');
 const PlatformSettings = require('../models/PlatformSettings');
 
+const GRACE_WINDOW_HOURS = 72;
+
 /**
- * Helper to compute realtime subscription status and days remaining
+ * Helper to compute realtime subscription status, grace window, and lock state
  */
-function computeRealtimeSub(sub) {
+function computeRealtimeSub(sub, pendingPayment = null) {
   if (!sub || !sub.endDate) {
+    const hasPending = Boolean(pendingPayment);
+    const graceEnd = pendingPayment?.graceUntil ? new Date(pendingPayment.graceUntil) : null;
+    const now = new Date();
+    const inGrace = Boolean(hasPending && graceEnd && graceEnd > now);
+    const graceHoursRemaining = inGrace
+      ? Math.max(1, Math.ceil((graceEnd.getTime() - now.getTime()) / (1000 * 60 * 60)))
+      : 0;
+
     return {
-      status: 'pending',
+      status: inGrace ? 'grace' : 'pending',
       daysRemaining: 0,
       isExpired: false,
       isExpiring: false,
-      isActive: false
+      isActive: inGrace,
+      isInGraceWindow: inGrace,
+      graceUntil: inGrace ? graceEnd : null,
+      graceHoursRemaining,
+      isLocked: false
     };
   }
 
@@ -29,12 +43,21 @@ function computeRealtimeSub(sub) {
   const end = new Date(sub.endDate);
   const diffTime = end.getTime() - now.getTime();
   const daysRemaining = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-  const isExpired = daysRemaining <= 0;
+  const isExpired = diffTime <= 0;
   const isExpiring = !isExpired && daysRemaining <= 7;
-  const isActive = !isExpired;
+
+  const rawGrace = sub.graceUntil || pendingPayment?.graceUntil || null;
+  const graceEnd = rawGrace ? new Date(rawGrace) : null;
+  const isInGraceWindow = Boolean(isExpired && pendingPayment && graceEnd && graceEnd > now);
+  const graceHoursRemaining = isInGraceWindow
+    ? Math.max(1, Math.ceil((graceEnd.getTime() - now.getTime()) / (1000 * 60 * 60)))
+    : 0;
+  const isLocked = Boolean(isExpired && !isInGraceWindow);
+  const isActive = Boolean(!isExpired || isInGraceWindow);
 
   let computedStatus = 'active';
-  if (isExpired) computedStatus = 'expired';
+  if (isInGraceWindow) computedStatus = 'grace';
+  else if (isExpired) computedStatus = 'expired';
   else if (isExpiring) computedStatus = 'expiring';
 
   return {
@@ -42,7 +65,11 @@ function computeRealtimeSub(sub) {
     daysRemaining: Math.max(0, daysRemaining),
     isExpired,
     isExpiring,
-    isActive
+    isActive,
+    isInGraceWindow,
+    graceUntil: isInGraceWindow ? graceEnd : null,
+    graceHoursRemaining,
+    isLocked
   };
 }
 
@@ -57,16 +84,26 @@ exports.getSubscriptionOverview = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Restaurant not found' });
     }
 
-    // Compute realtime status for restaurant subscription
+    // Pending payment request (needed before computing grace status)
+    const pendingPayment = await RenewalRequest.findOne({
+      restaurantId,
+      status: 'pending'
+    }).sort({ createdAt: -1 });
+
+    // Compute realtime status & grace state for restaurant subscription
     const rawSub = restaurant.subscription ? restaurant.subscription.toObject() : {};
-    const realtime = computeRealtimeSub(rawSub);
+    const realtime = computeRealtimeSub(rawSub, pendingPayment);
     const subscription = {
       ...rawSub,
       status: realtime.status,
       daysRemaining: realtime.daysRemaining,
       isExpired: realtime.isExpired,
       isExpiring: realtime.isExpiring,
-      isActive: realtime.isActive
+      isActive: realtime.isActive,
+      isInGraceWindow: realtime.isInGraceWindow,
+      graceUntil: realtime.graceUntil,
+      graceHoursRemaining: realtime.graceHoursRemaining,
+      isLocked: realtime.isLocked
     };
 
     // If packageId is populated, pull maxTables & features
@@ -92,14 +129,11 @@ exports.getSubscriptionOverview = async (req, res) => {
       paymentInstructions: settings?.paymentInstructions || 'Scan the QR code, pay the amount, and upload the screenshot with transaction reference / UTR number.'
     };
 
-    // Pending payment requests
-    const pendingPayment = await RenewalRequest.findOne({
-      restaurantId,
-      status: 'pending'
-    }).sort({ createdAt: -1 });
-
     // Payment / Request History
     const history = await RenewalRequest.find({ restaurantId }).sort({ createdAt: -1 });
+    const latestRequest = history[0] || null;
+    const latestRejectedRequest =
+      !pendingPayment && latestRequest?.status === 'rejected' ? latestRequest : null;
 
     // Support Tickets
     const tickets = await SubscriptionTicket.find({ restaurantId }).sort({ createdAt: -1 });
@@ -121,6 +155,7 @@ exports.getSubscriptionOverview = async (req, res) => {
         paymentConfig,
         hasPendingPayment: Boolean(pendingPayment),
         pendingPayment,
+        latestRejectedRequest,
         history,
         tickets
       }
@@ -244,7 +279,8 @@ exports.submitPaymentProof = async (req, res) => {
       });
     }
 
-    const screenshotUrl = `/uploads/subscription-proofs/${req.file.filename}`;
+    const screenshotUrl = req.file.fileUrl || `/uploads/subscription-proofs/${req.file.filename}`;
+    const graceUntil = new Date(Date.now() + GRACE_WINDOW_HOURS * 60 * 60 * 1000);
 
     const renewal = await RenewalRequest.create({
       restaurantId,
@@ -254,9 +290,9 @@ exports.submitPaymentProof = async (req, res) => {
       adminPhone: restaurant.admin?.phone || restaurant.contact?.phone || '',
       packageId: packageId || null,
       planName: packageName || restaurant.subscription?.packageName || 'Subscription Plan',
-      duration: duration || '30_days',
-      durationDays: Number(durationDays) || 30,
-      durationDisplay: durationDisplay || `${durationDays || 30} Days`,
+      duration: duration || '3_months',
+      durationDays: Number(durationDays) || 90,
+      durationDisplay: durationDisplay || `${durationDays || 90} Days`,
       amount: Number(amount) || 0,
       transactionRef: (transactionRef || '').trim(),
       screenshotUrl,
@@ -268,8 +304,13 @@ exports.submitPaymentProof = async (req, res) => {
       },
       requestType: requestType || 'renew',
       userNote: (userNote || '').trim(),
+      graceUntil,
       status: 'pending'
     });
+
+    if (!restaurant.subscription) restaurant.subscription = {};
+    restaurant.subscription.graceUntil = graceUntil;
+    await restaurant.save();
 
     sendNotification({
       recipientType: 'super_admin',
@@ -283,7 +324,9 @@ exports.submitPaymentProof = async (req, res) => {
     res.status(201).json({
       success: true,
       data: renewal,
-      message: 'Payment screenshot submitted successfully! Super admin will verify your payment and confirm your subscription.'
+      graceHours: GRACE_WINDOW_HOURS,
+      graceUntil,
+      message: `Payment screenshot submitted! Your service stays active under a ${GRACE_WINDOW_HOURS}-hour verification grace window while Super Admin verifies your payment.`
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

@@ -89,7 +89,8 @@ const restaurantSchema = new mongoose.Schema({
       default: 'pending'
     },
     startDate: { type: Date },
-    endDate: { type: Date }
+    endDate: { type: Date },
+    graceUntil: { type: Date, default: null }
   },
   status: {
     type: String,

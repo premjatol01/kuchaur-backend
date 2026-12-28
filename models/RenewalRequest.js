@@ -89,6 +89,7 @@ const renewalRequestSchema = new mongoose.Schema({
     },
     default: 'pending'
   },
+  graceUntil: { type: Date, default: null },
   reviewedAt: { type: Date },
   reviewedBy: {
     type: String,

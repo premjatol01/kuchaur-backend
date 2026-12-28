@@ -175,11 +175,27 @@ exports.getSubscriptions = async (req, res) => {
         (p) => String(p.restaurantId) === String(sub.restaurantId)
       );
       if (pending) {
+        const pendingObj = pending.toObject();
+        const graceEnd = pendingObj.graceUntil ? new Date(pendingObj.graceUntil) : null;
+        const isInGraceWindow = Boolean(doc.realtimeStatus === 'expired' && graceEnd && graceEnd > now);
+        const graceHoursRemaining = isInGraceWindow
+          ? Math.max(1, Math.ceil((graceEnd.getTime() - now.getTime()) / (1000 * 60 * 60)))
+          : 0;
         doc.hasPendingPayment = true;
-        doc.pendingPayment = pending.toObject();
+        doc.pendingPayment = {
+          ...pendingObj,
+          isInGraceWindow,
+          graceHoursRemaining,
+        };
+        doc.isInGraceWindow = isInGraceWindow;
+        doc.graceUntil = graceEnd;
+        doc.graceHoursRemaining = graceHoursRemaining;
       } else {
         doc.hasPendingPayment = false;
         doc.pendingPayment = null;
+        doc.isInGraceWindow = false;
+        doc.graceUntil = null;
+        doc.graceHoursRemaining = 0;
       }
 
       return doc;
@@ -586,7 +602,18 @@ exports.getPaymentRequests = async (req, res) => {
       ];
     }
     const requests = await RenewalRequest.find(query).sort({ createdAt: -1 });
-    res.status(200).json({ success: true, data: requests });
+    const now = new Date();
+    const enriched = requests.map((reqDoc) => {
+      const obj = reqDoc.toObject();
+      const graceEnd = obj.graceUntil ? new Date(obj.graceUntil) : null;
+      const isInGraceWindow = Boolean(obj.status === 'pending' && graceEnd && graceEnd > now);
+      obj.isInGraceWindow = isInGraceWindow;
+      obj.graceHoursRemaining = isInGraceWindow
+        ? Math.max(1, Math.ceil((graceEnd.getTime() - now.getTime()) / (1000 * 60 * 60)))
+        : 0;
+      return obj;
+    });
+    res.status(200).json({ success: true, data: enriched });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -628,25 +655,37 @@ exports.reviewPaymentRequest = async (req, res) => {
         pkg = await Package.findOne({ name: new RegExp('^' + request.planName + '$', 'i') });
       }
 
-      const durationDays = Number(request.durationDays || 30);
+      const durationDays = Number(request.durationDays || 90);
       const now = new Date();
       let start = now;
       let end = new Date(now);
+      const existingEnd = restaurant.subscription?.endDate ? new Date(restaurant.subscription.endDate) : null;
+      const graceMs = 72 * 60 * 60 * 1000;
 
-      // If restaurant has an active subscription that hasn't expired, extend from existing endDate
+      // Extend seamlessly from existing endDate if still active OR if renewed during the 72h grace window
       if (
-        restaurant.subscription?.endDate &&
-        new Date(restaurant.subscription.endDate) > now &&
-        request.requestType === 'renew'
+        existingEnd &&
+        request.requestType === 'renew' &&
+        (existingEnd > now || now.getTime() - existingEnd.getTime() <= graceMs)
       ) {
         start = new Date(restaurant.subscription.startDate || now);
-        end = new Date(restaurant.subscription.endDate);
+        end = new Date(existingEnd);
         end.setDate(end.getDate() + durationDays);
       } else {
         end.setDate(end.getDate() + durationDays);
       }
 
-      const display = request.durationDisplay || (durationDays === 30 ? '1 Month (30 Days)' : durationDays === 180 ? '6 Months (180 Days)' : durationDays === 365 ? '12 Months / 1 Year' : `${durationDays} Days`);
+      const display =
+        request.durationDisplay ||
+        (durationDays === 30
+          ? '1 Month Free Trial (30 Days)'
+          : durationDays === 90
+          ? '3 Months (90 Days)'
+          : durationDays === 180
+          ? '6 Months (180 Days)'
+          : durationDays === 365
+          ? '12 Months (1 Year)'
+          : `${durationDays} Days`);
 
       // Invalidate old active subscriptions for this restaurant
       await Subscription.updateMany(
@@ -671,7 +710,7 @@ exports.reviewPaymentRequest = async (req, res) => {
         features: pkg?.features || []
       });
 
-      // Update Restaurant document
+      // Update Restaurant document and clear temporary grace window
       restaurant.subscription = {
         packageId: pkg?._id || restaurant.subscription?.packageId,
         packageName: pkg?.name || request.planName,
@@ -681,9 +720,16 @@ exports.reviewPaymentRequest = async (req, res) => {
         price: request.amount || pkg?.price || 0,
         status: 'active',
         startDate: start,
-        endDate: end
+        endDate: end,
+        graceUntil: null
       };
       await restaurant.save();
+    } else if (finalStatus === 'rejected') {
+      const restaurant = await Restaurant.findById(request.restaurantId);
+      if (restaurant && restaurant.subscription) {
+        restaurant.subscription.graceUntil = null;
+        await restaurant.save();
+      }
     }
 
     sendNotification({
