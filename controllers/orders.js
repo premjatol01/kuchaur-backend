@@ -1286,6 +1286,23 @@ exports.createAdminManualOrder = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Items are required.' });
     }
 
+    const trimmedCustomerName = customer?.name ? String(customer.name).trim() : '';
+    if (trimmedCustomerName.length > 100) {
+      return res.status(400).json({ success: false, message: 'Customer name cannot exceed 100 characters.' });
+    }
+    if (customer?.mobile) {
+      const mobileDigits = String(customer.mobile).replace(/\D/g, '');
+      if (mobileDigits.length !== 10 || !/^[6-9]\d{9}$/.test(mobileDigits)) {
+        return res.status(400).json({ success: false, message: 'Customer mobile must be a valid 10-digit mobile number.' });
+      }
+    }
+    for (const item of items) {
+      const qty = Number(item.quantity);
+      if (!Number.isInteger(qty) || qty < 1 || qty > 1000) {
+        return res.status(400).json({ success: false, message: 'Each item quantity must be between 1 and 1,000.' });
+      }
+    }
+
     const table = await Table.findOne({ _id: tableId, restaurantId });
     if (!table) {
       return res.status(404).json({ success: false, message: 'Table not found.' });
@@ -1503,6 +1520,21 @@ exports.cancelOrderItems = async (req, res) => {
   try {
     const { selections, reason = 'other', comment = '' } = req.body;
 
+    const cleanReason = String(reason || '').trim();
+    const cleanComment = String(comment || '').trim();
+    if (!cleanReason) {
+      return res.status(400).json({ success: false, message: 'Cancellation reason is required.' });
+    }
+    if (cleanReason.length > 200) {
+      return res.status(400).json({ success: false, message: 'Cancellation reason cannot exceed 200 characters.' });
+    }
+    if (cleanComment.length > 500) {
+      return res.status(400).json({ success: false, message: 'Cancellation comment cannot exceed 500 characters.' });
+    }
+    if (cleanReason === 'other' && cleanComment.length < 3) {
+      return res.status(400).json({ success: false, message: 'Please enter a comment (at least 3 characters) when Other is selected.' });
+    }
+
     const order = await Order.findOne({ _id: req.params.id, restaurantId: req.user.restaurantId });
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
@@ -1540,12 +1572,12 @@ exports.cancelOrderItems = async (req, res) => {
       order.cancellations.push({
         itemId: cancelledRecords[0].itemId,
         quantity: cancelledRecords.reduce((sum, c) => sum + c.quantity, 0),
-        reason,
-        comment,
+        reason: cleanReason,
+        comment: cleanComment,
         at: new Date()
       });
-      order.cancelReason = reason;
-      order.cancelComment = comment;
+      order.cancelReason = cleanReason;
+      order.cancelComment = cleanComment;
       order.cancelledAt = new Date();
       recalcOrderDoc(order);
       await order.save();
@@ -1703,8 +1735,13 @@ exports.markSessionPaid = async (req, res) => {
     const liveOrders = orders.filter((o) => o.status !== 'cancelled');
     const subtotal = liveOrders.reduce((sum, o) => sum + (o.subtotal || 0), 0);
     const ordersDiscount = liveOrders.reduce((sum, o) => sum + (o.discount || 0), 0);
+    const hasManualDiscount = req.body.discount !== undefined && req.body.discount !== null && req.body.discount !== '';
     const manualDiscount = Number(req.body.discount);
-    const appliedDiscount = !isNaN(manualDiscount) && manualDiscount >= 0
+    if (hasManualDiscount && (isNaN(manualDiscount) || manualDiscount < 0 || manualDiscount > subtotal)) {
+      if (dbSession) await dbSession.abortTransaction();
+      return res.status(400).json({ success: false, message: `Discount must be between ₹0 and ₹${subtotal}.` });
+    }
+    const appliedDiscount = hasManualDiscount
       ? manualDiscount
       : (ordersDiscount > 0 ? ordersDiscount : (session.discount || 0));
 
@@ -1732,11 +1769,33 @@ exports.markSessionPaid = async (req, res) => {
     session.paymentStatus = total > 0 ? 'successful' : 'not_required';
     const allowedMethods = ['cash', 'upi', 'card', 'online', 'other'];
     const pMethod = String(req.body.paymentMethod || 'cash').toLowerCase();
+    const cleanRef = req.body.paymentRef ? String(req.body.paymentRef).trim() : '';
+    const cleanNote = req.body.paymentNote ? String(req.body.paymentNote).trim() : '';
+    if (cleanRef.length > 100) {
+      if (dbSession) await dbSession.abortTransaction();
+      return res.status(400).json({ success: false, message: 'Payment reference cannot exceed 100 characters.' });
+    }
+    if (cleanNote.length > 500) {
+      if (dbSession) await dbSession.abortTransaction();
+      return res.status(400).json({ success: false, message: 'Payment note cannot exceed 500 characters.' });
+    }
+
+    const cleanCustomerName = req.body.customerName ? String(req.body.customerName).trim() : '';
+    const cleanCustomerMobile = req.body.customerMobile ? String(req.body.customerMobile).replace(/\D/g, '') : '';
+    if (cleanCustomerName.length > 100) {
+      if (dbSession) await dbSession.abortTransaction();
+      return res.status(400).json({ success: false, message: 'Customer name cannot exceed 100 characters.' });
+    }
+    if (req.body.customerMobile && (cleanCustomerMobile.length !== 10 || !/^[6-9]\d{9}$/.test(cleanCustomerMobile))) {
+      if (dbSession) await dbSession.abortTransaction();
+      return res.status(400).json({ success: false, message: 'Customer mobile must be a valid 10-digit mobile number.' });
+    }
+
     session.paymentMethod = allowedMethods.includes(pMethod) ? pMethod : 'cash';
-    if (req.body.paymentRef) session.paymentRef = String(req.body.paymentRef).trim();
-    if (req.body.paymentNote) session.paymentNote = String(req.body.paymentNote).trim();
-    if (req.body.customerMobile) session.customerMobile = String(req.body.customerMobile).trim();
-    if (req.body.customerName) session.customerName = String(req.body.customerName).trim();
+    if (cleanRef) session.paymentRef = cleanRef;
+    if (cleanNote) session.paymentNote = cleanNote;
+    if (cleanCustomerMobile) session.customerMobile = cleanCustomerMobile;
+    if (cleanCustomerName) session.customerName = cleanCustomerName;
     session.paidAt = now;
     session.closedAt = now;
     session.orderIds = orders.map((o) => o._id);
