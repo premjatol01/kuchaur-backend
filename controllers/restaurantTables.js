@@ -168,16 +168,34 @@ function resolveTableLimit(restaurant) {
 exports.getTables = async (req, res) => {
   try {
     const restaurantId = req.user.restaurantId;
-    const tables = await Table.find({ restaurantId })
-      .populate('qrCodeId')
-      .sort({ createdAt: -1 });
+    const { search, status } = req.query;
 
-    const restaurant = await Restaurant.findById(restaurantId).populate('subscription.packageId');
+    const query = { restaurantId };
+    if (status === 'active' || status === 'inactive') {
+      query.status = status;
+    }
+
+    if (typeof search === 'string' && search.trim()) {
+      const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(escaped, 'i');
+      query.$or = [
+        { tableNo: regex },
+        { tableId: regex },
+        { section: regex }
+      ];
+    }
+
+    const [tables, totalTables, restaurant] = await Promise.all([
+      Table.find(query).populate('qrCodeId').sort({ createdAt: -1 }),
+      Table.countDocuments({ restaurantId }),
+      Restaurant.findById(restaurantId).populate('subscription.packageId')
+    ]);
     const { maxTables, planName } = resolveTableLimit(restaurant);
 
     res.status(200).json({
       success: true,
       data: tables,
+      totalTables,
       maxTables,
       planName
     });
