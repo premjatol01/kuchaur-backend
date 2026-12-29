@@ -52,8 +52,33 @@ exports.getOffers = async (req, res) => {
       return res.status(400).json({ success: false, message: 'No restaurant associated with this user' });
     }
 
-    const offers = await Offer.find({ restaurantId }).sort({ createdAt: -1 });
-    res.status(200).json({ success: true, count: offers.length, data: offers });
+    const { search, type, status } = req.query;
+    const query = { restaurantId };
+
+    if (['repeat_order', 'order_value', 'low_traffic'].includes(type)) {
+      query.type = type;
+    }
+    if (status === 'active' || status === 'inactive') {
+      query.status = status;
+    }
+    if (typeof search === 'string' && search.trim()) {
+      const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      query.name = new RegExp(escaped, 'i');
+    }
+
+    const [offers, totalCount, activeCount, inactiveCount] = await Promise.all([
+      Offer.find(query).sort({ createdAt: -1 }),
+      Offer.countDocuments({ restaurantId }),
+      Offer.countDocuments({ restaurantId, status: 'active' }),
+      Offer.countDocuments({ restaurantId, status: 'inactive' }),
+    ]);
+
+    res.status(200).json({
+      success: true,
+      count: offers.length,
+      data: offers,
+      stats: { total: totalCount, active: activeCount, inactive: inactiveCount },
+    });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message || 'Server error fetching offers' });
   }
