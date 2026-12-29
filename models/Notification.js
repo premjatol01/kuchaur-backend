@@ -35,6 +35,7 @@ const notificationSchema = new mongoose.Schema(
           'system',
           'waiter_call',
           'ticket',
+          'inquiry',
         ],
         message: 'Invalid notification category'
       },

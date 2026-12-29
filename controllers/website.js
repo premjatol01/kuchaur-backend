@@ -5,6 +5,8 @@ const WebsiteConfig = require('../models/WebsiteConfig');
 const WebsiteSection = require('../models/WebsiteSection');
 const Inquiry = require('../models/Inquiry');
 const Restaurant = require('../models/Restaurant');
+const { emitToRestaurant } = require('../socket');
+const { sendNotification } = require('../utils/notificationHelper');
 
 /**
  * Saves a base64 data URL to the public/uploads/website directory and returns the relative path.
@@ -1106,6 +1108,34 @@ exports.submitPublicInquiry = async (req, res) => {
       message,
       status: 'new'
     });
+
+    const formattedInquiry = {
+      id: inquiry._id.toString(),
+      _id: inquiry._id,
+      name: inquiry.name,
+      mobile: inquiry.mobile,
+      email: inquiry.email,
+      purpose: inquiry.purpose,
+      message: inquiry.message,
+      status: inquiry.status,
+      submittedAt: inquiry.submittedAt
+    };
+
+    emitToRestaurant(restaurant._id, 'inquiry:created', { inquiry: formattedInquiry });
+
+    sendNotification({
+      recipientType: 'restaurant',
+      restaurantId: restaurant._id,
+      targetRoles: ['admin', 'manager', 'all'],
+      category: 'inquiry',
+      title: `New inquiry from ${inquiry.name}`,
+      message: `${inquiry.purpose ? `${inquiry.purpose} · ` : ''}${String(inquiry.message || '').slice(0, 120)}`,
+      actionUrl: '/website?tab=inquiries',
+      metadata: {
+        inquiryId: inquiry._id.toString(),
+        purpose: inquiry.purpose || '',
+      },
+    }).catch((err) => console.warn('[Website] Inquiry notification failed:', err.message));
 
     res.status(201).json({
       success: true,
