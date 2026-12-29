@@ -11,9 +11,10 @@ const {
   JWT_REFRESH_SECRET
 } = require('../utils/generateToken');
 
-const ROLE_COOKIE_MAX_AGE_MS = 60 * 60 * 1000;
-const REFRESH_COOKIE_MAX_AGE_MS = 365 * 24 * 60 * 60 * 1000;
-const ROLLING_REFRESH_THRESHOLD_SEC = 180 * 24 * 60 * 60; // renew refresh token if < 180 days remain
+const ACCESS_REMEMBER_TTL = '3d';
+const REFRESH_REMEMBER_TTL = '3d';
+const REMEMBER_COOKIE_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
+const SLIDING_SESSION_ROTATE_BELOW_SEC = 66 * 60 * 60; // slide forward if < 66h left (>= 6h used)
 
 /**
  * Resolve role, permissions, and owner/staff claims consistently across login,
@@ -64,8 +65,8 @@ async function resolveRestaurantClaims(user, { updateLastLogin = false } = {}) {
 }
 
 /**
- * Verify a refresh token and issue a fresh 1h access token (and roll the 365d
- * refresh token when it approaches half-life so "Remember me" stays continuous).
+ * Verify a 3-day refresh token and slide the session forward by issuing a fresh
+ * 3-day access token and a rotated 3-day refresh token.
  */
 async function issueSessionFromRefreshToken(res, token) {
   let decoded;
@@ -86,10 +87,10 @@ async function issueSessionFromRefreshToken(res, token) {
   if (user.status !== 'active') {
     return { errorStatus: 403, message: 'Your account is inactive. Please contact administrator.' };
   }
-  if (user.role !== 'restaurant_admin') {
-    return { errorStatus: 403, message: 'Refresh token only supported for restaurant admin' };
+  if (user.role !== 'restaurant_admin' && user.role !== 'super_admin') {
+    return { errorStatus: 403, message: 'Refresh token is only supported for admin accounts' };
   }
-  if (user.restaurantId) {
+  if (user.role === 'restaurant_admin' && user.restaurantId) {
     const restro = await Restaurant.findById(user.restaurantId).select('status');
     if (restro && restro.status !== 'active') {
       return { errorStatus: 403, message: 'Your restaurant account is inactive. Please contact administrator.' };
@@ -100,35 +101,42 @@ async function issueSessionFromRefreshToken(res, token) {
   }
 
   const { displayName, extraClaims } = await resolveRestaurantClaims(user);
-  const newAccessToken = generateAccessToken(user._id, user.role, user.restaurantId, '1h', extraClaims);
+  const newAccessToken = generateAccessToken(
+    user._id,
+    user.role,
+    user.restaurantId,
+    ACCESS_REMEMBER_TTL,
+    extraClaims
+  );
+  const newRefreshToken = generateRefreshToken(
+    user._id,
+    user.role,
+    user.restaurantId,
+    REFRESH_REMEMBER_TTL
+  );
+
+  user.refreshToken = newRefreshToken;
+  await user.save();
+
   const isProd = process.env.NODE_ENV === 'production';
 
   res.cookie('jwt', newAccessToken, {
     httpOnly: true,
     secure: isProd,
     sameSite: 'lax',
-    maxAge: ROLE_COOKIE_MAX_AGE_MS,
+    maxAge: REMEMBER_COOKIE_MAX_AGE_MS,
   });
 
-  // Roll refresh token if less than 180 days remain so continuous sessions never hit a cliff
-  let activeRefreshToken = token;
-  const secondsRemaining = (decoded.exp || 0) - Math.floor(Date.now() / 1000);
-  if (secondsRemaining < ROLLING_REFRESH_THRESHOLD_SEC) {
-    activeRefreshToken = generateRefreshToken(user._id, user.role, user.restaurantId, '365d');
-    user.refreshToken = activeRefreshToken;
-    await user.save();
-
-    res.cookie('refreshToken', activeRefreshToken, {
-      httpOnly: true,
-      secure: isProd,
-      sameSite: 'lax',
-      maxAge: REFRESH_COOKIE_MAX_AGE_MS,
-    });
-  }
+  res.cookie('refreshToken', newRefreshToken, {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: 'lax',
+    maxAge: REMEMBER_COOKIE_MAX_AGE_MS,
+  });
 
   return {
     token: newAccessToken,
-    refreshToken: activeRefreshToken,
+    refreshToken: newRefreshToken,
     rememberMe: true,
     user: {
       _id: user._id,
@@ -194,9 +202,7 @@ const loginUser = async (req, res) => {
 
       // Update last login timestamp and refresh token record
       user.lastLoginAt = new Date();
-      if (user.role === 'restaurant_admin') {
-        user.refreshToken = isRemember ? refreshToken : null;
-      }
+      user.refreshToken = isRemember ? refreshToken : null;
       await user.save();
 
       res.status(200).json({
@@ -327,8 +333,8 @@ const getSessionHandler = async (req, res) => {
         const decoded = jwt.verify(accessToken, JWT_SECRET);
         if (!decoded.tokenType || decoded.tokenType === 'access') {
           const user = await User.findById(decoded.userId).select('-password');
-          if (user && user.status === 'active' && user.role === 'restaurant_admin') {
-            if (user.restaurantId) {
+          if (user && user.status === 'active' && (user.role === 'restaurant_admin' || user.role === 'super_admin')) {
+            if (user.role === 'restaurant_admin' && user.restaurantId) {
               const restro = await Restaurant.findById(user.restaurantId).select('status');
               if (restro && restro.status !== 'active') {
                 return res.status(403).json({
@@ -338,8 +344,17 @@ const getSessionHandler = async (req, res) => {
               }
             }
 
-            const { displayName, extraClaims } = await resolveRestaurantClaims(user);
             const rememberActive = Boolean(user.refreshToken);
+            const secondsRemaining = (decoded.exp || 0) - Math.floor(Date.now() / 1000);
+            // If user checked Remember Me and returns after >= 6h, slide their 3-day session forward
+            if (rememberActive && secondsRemaining < SLIDING_SESSION_ROTATE_BELOW_SEC) {
+              const slid = await issueSessionFromRefreshToken(res, user.refreshToken);
+              if (!slid.errorStatus) {
+                return res.status(200).json({ success: true, data: slid });
+              }
+            }
+
+            const { displayName, extraClaims } = await resolveRestaurantClaims(user);
             return res.status(200).json({
               success: true,
               data: {
