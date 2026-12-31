@@ -84,6 +84,15 @@ const platformSettingsSchema = new mongoose.Schema({
     trim: true,
     maxlength: [1000, 'Instructions cannot exceed 1000 characters'],
     default: 'Scan the QR code using any UPI app (GPay, PhonePe, Paytm), complete the payment, and upload the screenshot with transaction reference / UTR number.'
+  },
+  billing: {
+    invoicePrefix: { type: String, trim: true, uppercase: true, maxlength: [8, 'Prefix cannot exceed 8 characters'], match: [/^[A-Z0-9]+$/i, 'Use letters and numbers only in the prefix'], default: 'KA' },
+    gstRate: { type: Number, min: [0, 'GST cannot be negative'], max: [28, 'GST cannot exceed 28%'], default: 0 },
+    gstin: { type: String, trim: true, uppercase: true, maxlength: [15, 'GSTIN has 15 characters'], default: '' },
+    graceDays: { type: Number, min: [0, 'Grace days cannot be negative'], max: [30, 'Grace cannot exceed 30 days'], default: 3 },
+    renewalInvoiceDays: { type: Number, min: [1, 'Send at least 1 day before'], max: [30, 'Send at most 30 days before'], default: 7 },
+    // Off until the super admin has checked who would be affected.
+    enforceExpiry: { type: Boolean, default: false }
   }
 }, { timestamps: true });
 

@@ -1,5 +1,8 @@
 const express = require('express');
 const router = express.Router();
+const { protect } = require('../middleware/auth');
+const { roleGuard } = require('../middleware/roleGuard');
+const superAdminOnly = [protect, roleGuard('super_admin')];
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
@@ -40,18 +43,18 @@ const {
 
 router.route('/categories')
   .get(getCategories)
-  .post(upload.single('image'), createCategory);
+  .post(superAdminOnly, upload.single('image'), createCategory);
 
 router.route('/categories/:id')
-  .put(upload.single('image'), updateCategory)
-  .delete(deleteCategory);
+  .put(superAdminOnly, upload.single('image'), updateCategory)
+  .delete(superAdminOnly, deleteCategory);
 
 router.route('/items')
   .get(getItems)
-  .post(upload.single('image'), createItem);
+  .post(superAdminOnly, upload.single('image'), createItem);
 
 router.route('/items/:id')
-  .put(upload.single('image'), updateItem)
-  .delete(deleteItem);
+  .put(superAdminOnly, upload.single('image'), updateItem)
+  .delete(superAdminOnly, deleteItem);
 
 module.exports = router;

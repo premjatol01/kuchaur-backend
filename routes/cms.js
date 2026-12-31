@@ -1,5 +1,8 @@
 const express = require('express');
 const router = express.Router();
+const { protect } = require('../middleware/auth');
+const { roleGuard } = require('../middleware/roleGuard');
+const superAdminOnly = [protect, roleGuard('super_admin')];
 
 const {
   getCmsData,
@@ -14,11 +17,11 @@ const {
 router.get('/', getCmsData);
 
 // Routes to manage CMS website configuration & sections
-router.put('/config', updateCmsConfig);
-router.post('/publish', publishWebsite);
-router.post('/unpublish', unpublishWebsite);
+router.put('/config', superAdminOnly, updateCmsConfig);
+router.post('/publish', superAdminOnly, publishWebsite);
+router.post('/unpublish', superAdminOnly, unpublishWebsite);
 
-router.put('/sections/:sectionId', updateCmsSection);
-router.patch('/sections/:sectionId/toggle', toggleCmsSection);
+router.put('/sections/:sectionId', superAdminOnly, updateCmsSection);
+router.patch('/sections/:sectionId/toggle', superAdminOnly, toggleCmsSection);
 
 module.exports = router;

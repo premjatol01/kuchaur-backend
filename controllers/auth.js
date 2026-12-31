@@ -241,6 +241,12 @@ const registerSuperAdmin = async (req, res) => {
   try {
     const { name, email, password } = req.body;
 
+    // Only the very first super admin can be created without a login.
+    const superAdminExists = await User.exists({ role: 'super_admin' });
+    if (superAdminExists && req.user?.role !== 'super_admin') {
+      return res.status(403).json({ success: false, message: 'Sign in as a super admin to add another super admin' });
+    }
+
     const userExists = await User.findOne({ email });
 
     if (userExists) {

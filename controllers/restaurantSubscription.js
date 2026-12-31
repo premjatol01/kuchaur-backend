@@ -10,331 +10,247 @@ const Subscription = require('../models/Subscription');
 const RenewalRequest = require('../models/RenewalRequest');
 const SubscriptionTicket = require('../models/SubscriptionTicket');
 const PlatformSettings = require('../models/PlatformSettings');
-const { isFreeTrialPlan, computeTrialEligibility } = require('../utils/trialEligibility');
+const Invoice = require('../models/Invoice');
+const { computeTrialEligibility } = require('../utils/trialEligibility');
+const { getAccess, billingSettings } = require('../services/access');
+const { subscriptionView } = require('../services/subscriptionView');
+const billing = require('../services/billing');
+const razorpay = require('../services/razorpay');
+const { fail, handle } = require('../utils/httpError');
 
 const GRACE_WINDOW_HOURS = 72;
 
-/**
- * Helper to compute realtime subscription status, grace window, and lock state
- */
-function computeRealtimeSub(sub, pendingPayment = null) {
-  if (!sub || !sub.endDate) {
-    const hasPending = Boolean(pendingPayment);
-    const graceEnd = pendingPayment?.graceUntil ? new Date(pendingPayment.graceUntil) : null;
-    const now = new Date();
-    const inGrace = Boolean(hasPending && graceEnd && graceEnd > now);
-    const graceHoursRemaining = inGrace
-      ? Math.max(1, Math.ceil((graceEnd.getTime() - now.getTime()) / (1000 * 60 * 60)))
-      : 0;
+const who = (req) => req.user?.name || 'Restaurant';
 
-    return {
-      status: inGrace ? 'grace' : 'pending',
-      daysRemaining: 0,
-      isExpired: false,
-      isExpiring: false,
-      isActive: inGrace,
-      isInGraceWindow: inGrace,
-      graceUntil: inGrace ? graceEnd : null,
-      graceHoursRemaining,
-      isLocked: false
-    };
-  }
+const openInvoiceFields = 'number kind status source lines subtotal discount taxRate tax total issuedAt dueAt paidAt seller buyer razorpay.url order.packageName order.durationDisplay createdAt';
 
-  const now = new Date();
-  const end = new Date(sub.endDate);
-  const diffTime = end.getTime() - now.getTime();
-  const daysRemaining = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-  const isExpired = diffTime <= 0;
-  const isExpiring = !isExpired && daysRemaining <= 7;
-
-  const rawGrace = sub.graceUntil || pendingPayment?.graceUntil || null;
-  const graceEnd = rawGrace ? new Date(rawGrace) : null;
-  const isInGraceWindow = Boolean(isExpired && pendingPayment && graceEnd && graceEnd > now);
-  const graceHoursRemaining = isInGraceWindow
-    ? Math.max(1, Math.ceil((graceEnd.getTime() - now.getTime()) / (1000 * 60 * 60)))
-    : 0;
-  const isLocked = Boolean(isExpired && !isInGraceWindow);
-  const isActive = Boolean(!isExpired || isInGraceWindow);
-
-  let computedStatus = 'active';
-  if (isInGraceWindow) computedStatus = 'grace';
-  else if (isExpired) computedStatus = 'expired';
-  else if (isExpiring) computedStatus = 'expiring';
-
-  return {
-    status: computedStatus,
-    daysRemaining: Math.max(0, daysRemaining),
-    isExpired,
-    isExpiring,
-    isActive,
-    isInGraceWindow,
-    graceUntil: isInGraceWindow ? graceEnd : null,
-    graceHoursRemaining,
-    isLocked
-  };
-}
-
-// @desc    Get restaurant subscription overview, packages, payment config, history, and tickets
+// @desc    Plan, modules, plans on sale, invoices, payment settings and tickets
 // @route   GET /api/restaurant/subscription
-// @access  Private (Restaurant Admin)
-exports.getSubscriptionOverview = async (req, res) => {
-  try {
-    const restaurantId = req.user.restaurantId;
-    const restaurant = await Restaurant.findById(restaurantId).populate('subscription.packageId');
-    if (!restaurant) {
-      return res.status(404).json({ success: false, message: 'Restaurant not found' });
-    }
+exports.getSubscriptionOverview = handle(async (req, res) => {
+  const restaurantId = req.user.restaurantId;
+  await ensurePackagesSynced();
+  const restaurant = await Restaurant.findById(restaurantId);
+  if (!restaurant) fail(404, 'Restaurant not found');
 
-    // Pending payment request (needed before computing grace status)
-    const pendingPayment = await RenewalRequest.findOne({
-      restaurantId,
-      status: 'pending'
-    }).sort({ createdAt: -1 });
+  const [access, packages, settings, history, tickets, trialEligibility, invoices, scheduled, settingsBilling] = await Promise.all([
+    getAccess(restaurant),
+    Package.find({ status: 'active', $or: [{ restaurantId: null }, { restaurantId }] }).sort({ price: 1, createdAt: 1 }).lean(),
+    PlatformSettings.findOne({}).lean(),
+    RenewalRequest.find({ restaurantId }).sort({ createdAt: -1 }).lean(),
+    SubscriptionTicket.find({ restaurantId }).sort({ createdAt: -1 }).lean(),
+    computeTrialEligibility(restaurant),
+    Invoice.find({ restaurantId }).select(openInvoiceFields).sort({ createdAt: -1 }).limit(50).lean(),
+    Subscription.findOne({ restaurantId, status: 'scheduled' }).select('packageName startDate endDate durationDisplay').lean(),
+    billingSettings(),
+  ]);
 
-    // Compute realtime status & grace state for restaurant subscription
-    const rawSub = restaurant.subscription ? restaurant.subscription.toObject() : {};
-    const realtime = computeRealtimeSub(rawSub, pendingPayment);
-    const subscription = {
-      ...rawSub,
-      status: realtime.status,
-      daysRemaining: realtime.daysRemaining,
-      isExpired: realtime.isExpired,
-      isExpiring: realtime.isExpiring,
-      isActive: realtime.isActive,
-      isInGraceWindow: realtime.isInGraceWindow,
-      graceUntil: realtime.graceUntil,
-      graceHoursRemaining: realtime.graceHoursRemaining,
-      isLocked: realtime.isLocked
-    };
+  const pendingPayment = history.find((h) => h.status === 'pending') || null;
+  const rawSub = restaurant.subscription ? restaurant.subscription.toObject() : {};
+  const hoursLeft = access.graceUntil ? Math.max(1, Math.ceil((access.graceUntil - Date.now()) / (60 * 60 * 1000))) : 0;
 
-    // If packageId is populated, pull maxTables & features
-    if (restaurant.subscription?.packageId) {
-      const pkg = restaurant.subscription.packageId;
-      subscription.maxTables = pkg.maxTables;
-      subscription.features = pkg.features || [];
-      subscription.description = pkg.description;
-    }
-
-    await ensurePackagesSynced();
-
-    // Available Packages from database
-    const packages = await Package.find({ status: 'active' }).sort({ price: 1, createdAt: 1 });
-
-    // Payment Config from Platform Settings
-    const settings = await PlatformSettings.findOne({});
-    const paymentConfig = {
-      paymentQrUrl: settings?.paymentQrUrl || null,
-      paymentUpiId: settings?.paymentUpiId || 'kuchaur@upi',
-      paymentAccountName: settings?.paymentAccountName || 'KuchAur Technologies',
-      paymentBankDetails: settings?.paymentBankDetails || '',
-      paymentInstructions: settings?.paymentInstructions || 'Scan the QR code, pay the amount, and upload the screenshot with transaction reference / UTR number.'
-    };
-
-    // Payment / Request History
-    const history = await RenewalRequest.find({ restaurantId }).sort({ createdAt: -1 });
-    const latestRequest = history[0] || null;
-    const latestRejectedRequest =
-      !pendingPayment && latestRequest?.status === 'rejected' ? latestRequest : null;
-
-    // Support Tickets
-    const tickets = await SubscriptionTicket.find({ restaurantId }).sort({ createdAt: -1 });
-    const trialEligibility = await computeTrialEligibility(restaurant);
-
-    res.status(200).json({
-      success: true,
-      data: {
-        restaurant: {
-          id: restaurant._id,
-          name: restaurant.name,
-          adminName: restaurant.admin?.name || req.user.name,
-          adminEmail: restaurant.admin?.email || req.user.email,
-          adminPhone: restaurant.admin?.phone || restaurant.contact?.phone || ''
-        },
-        subscription,
-        trialEligibility,
-        packages,
-        durations: BILLING_DURATIONS,
-        trialDuration: TRIAL_DURATION,
-        paymentConfig,
-        hasPendingPayment: Boolean(pendingPayment),
-        pendingPayment,
-        latestRejectedRequest,
-        history,
-        tickets
-      }
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
-  }
-};
-
-// @desc    Submit payment screenshot for manual verification
-// @route   POST /api/restaurant/subscription/payment
-// @access  Private (Restaurant Admin)
-exports.submitPaymentProof = async (req, res) => {
-  try {
-    const restaurantId = req.user.restaurantId;
-    const restaurant = await Restaurant.findById(restaurantId);
-    if (!restaurant) {
-      return res.status(404).json({ success: false, message: 'Restaurant not found' });
-    }
-
-    const {
-      packageId,
-      packageName,
-      duration,
-      durationDays,
-      durationDisplay,
-      amount,
-      transactionRef,
-      userNote,
-      requestType
-    } = req.body;
-
-    const numAmount = Number(amount) || 0;
-    const isFreeTrial = isFreeTrialPlan({ packageName, price: numAmount, duration });
-
-    // Prevent switching to another request while a paid verification is already pending
-    const pendingExisting = await RenewalRequest.findOne({ restaurantId, status: 'pending' });
-    if (pendingExisting) {
-      return res.status(400).json({
-        success: false,
-        message: 'A payment verification request is already pending. Super admin will review it shortly.'
-      });
-    }
-
-    // --- INSTANT 1-MONTH FREE TRIAL ACTIVATION ---
-    if (isFreeTrial) {
-      const eligibility = await computeTrialEligibility(restaurant);
-      if (!eligibility.isEligible) {
-        return res.status(400).json({
-          success: false,
-          code: 'TRIAL_NOT_ELIGIBLE',
-          reason: eligibility.reason,
-          message: eligibility.message
-        });
-      }
-
-      let pkg = null;
-      if (packageId) pkg = await Package.findById(packageId);
-      if (!pkg) pkg = await Package.findOne({ name: /1 Month Free Trial/i });
-
-      const trialDays = 30;
-      const now = new Date();
-      const endDate = new Date(now);
-      endDate.setDate(endDate.getDate() + trialDays);
-
-      // Directly update restaurant subscription and permanently mark one-time trial used
-      restaurant.subscription = {
-        packageId: pkg?._id || null,
-        packageName: pkg?.name || '1 Month Free Trial',
-        duration: '30_days',
-        durationDisplay: '30 Days Free Trial',
-        price: 0,
-        startDate: now,
-        endDate: endDate,
-        status: 'active',
-        graceUntil: null
-      };
-      restaurant.hasUsedFreeTrial = true;
-      restaurant.trialUsedAt = restaurant.trialUsedAt || now;
-      await restaurant.save();
-
-      // Deactivate any old active subscription record
-      await Subscription.updateMany(
-        { restaurantId: restaurant._id, status: 'active' },
-        { $set: { status: 'cancelled' } }
-      );
-
-      const sub = await Subscription.create({
-        restaurantId: restaurant._id,
-        restaurantName: restaurant.name,
+  res.json({
+    success: true,
+    data: {
+      restaurant: {
+        id: restaurant._id,
+        name: restaurant.name,
         adminName: restaurant.admin?.name || req.user.name,
         adminEmail: restaurant.admin?.email || req.user.email,
-        packageId: pkg?._id,
-        packageName: pkg?.name || '1 Month Free Trial',
-        duration: trialDays,
-        durationDisplay: '30 Days Free Trial',
-        startDate: now,
-        endDate: endDate,
-        price: 0,
-        status: 'active',
-        features: pkg?.features || []
-      });
-
-      sendNotification({
-        recipientType: 'super_admin',
-        category: 'subscription',
-        title: 'Free Trial Activated',
-        message: `${restaurant.name} activated their 1-Month Free Trial.`,
-        actionUrl: '/subscriptions',
-        metadata: { restaurantId: restaurant._id, planName: '1-Month Free Trial' }
-      }).catch((err) => console.error(err?.message));
-
-      return res.status(200).json({
-        success: true,
-        data: sub,
-        message: '🎉 Congratulations! Your 1-Month Free Trial has been activated successfully with full features for 30 days!'
-      });
-    }
-
-    if (!req.file) {
-      return res.status(400).json({ success: false, message: 'Please upload your payment screenshot.' });
-    }
-
-    const screenshotUrl = req.file.fileUrl || `/uploads/subscription-proofs/${req.file.filename}`;
-    const graceUntil = new Date(Date.now() + GRACE_WINDOW_HOURS * 60 * 60 * 1000);
-
-    const renewal = await RenewalRequest.create({
-      restaurantId,
-      restaurantName: restaurant.name,
-      adminName: restaurant.admin?.name || req.user.name,
-      adminEmail: restaurant.admin?.email || req.user.email,
-      adminPhone: restaurant.admin?.phone || restaurant.contact?.phone || '',
-      packageId: packageId || null,
-      planName: packageName || restaurant.subscription?.packageName || 'Subscription Plan',
-      duration: duration || '3_months',
-      durationDays: Number(durationDays) || 90,
-      durationDisplay: durationDisplay || `${durationDays || 90} Days`,
-      amount: Number(amount) || 0,
-      transactionRef: (transactionRef || '').trim(),
-      screenshotUrl,
-      screenshot: {
-        name: req.file.originalname,
-        size: req.file.size,
-        type: req.file.mimetype,
-        url: screenshotUrl
+        adminPhone: restaurant.admin?.phone || restaurant.contact?.phone || '',
       },
-      requestType: requestType || 'renew',
-      userNote: (userNote || '').trim(),
-      graceUntil,
-      status: 'pending'
-    });
+      subscription: { ...rawSub, ...subscriptionView(access), graceHoursRemaining: hoursLeft, scheduled },
+      trialEligibility,
+      packages,
+      durations: BILLING_DURATIONS,
+      trialDuration: TRIAL_DURATION,
+      onlinePayment: razorpay.isConfigured(),
+      gstRate: settingsBilling.gstRate,
+      paymentConfig: {
+        paymentQrUrl: settings?.paymentQrUrl || null,
+        paymentUpiId: settings?.paymentUpiId || 'kuchaur@upi',
+        paymentAccountName: settings?.paymentAccountName || 'KuchAur Technologies',
+        paymentBankDetails: settings?.paymentBankDetails || '',
+        paymentInstructions: settings?.paymentInstructions || 'Scan the QR code, pay the amount, and upload the screenshot with transaction reference / UTR number.',
+      },
+      invoices,
+      hasPendingPayment: Boolean(pendingPayment),
+      pendingPayment,
+      latestRejectedRequest: !pendingPayment && history[0]?.status === 'rejected' ? history[0] : null,
+      history,
+      tickets,
+    },
+  });
+});
 
-    if (!restaurant.subscription) restaurant.subscription = {};
-    restaurant.subscription.graceUntil = graceUntil;
-    await restaurant.save();
+async function ownRestaurant(req) {
+  const restaurant = await Restaurant.findById(req.user.restaurantId);
+  if (!restaurant) fail(404, 'Restaurant not found');
+  return restaurant;
+}
 
-    sendNotification({
-      recipientType: 'super_admin',
-      category: 'subscription',
-      title: 'New Subscription Payment Proof',
-      message: `${restaurant.name} submitted payment proof of ₹${renewal.amount} for ${renewal.planName}.`,
-      actionUrl: '/subscriptions',
-      metadata: { renewalId: renewal._id, restaurantId: restaurant._id, amount: renewal.amount }
-    }).catch((err) => console.error(err?.message));
-
-    res.status(201).json({
-      success: true,
-      data: renewal,
-      graceHours: GRACE_WINDOW_HOURS,
-      graceUntil,
-      message: `Payment screenshot submitted! Your service stays active under a ${GRACE_WINDOW_HOURS}-hour verification grace window while Super Admin verifies your payment.`
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+async function noPendingProof(restaurantId) {
+  if (await RenewalRequest.exists({ restaurantId, status: 'pending' })) {
+    fail(409, 'Your last payment is still being checked. Please wait for that first.');
   }
+}
+
+const quoteView = (q, gstRate) => {
+  const tax = billing.round2((q.amount * gstRate) / 100);
+  return {
+    kind: q.kind, isTrial: q.isTrial, packageName: q.order.packageName, durationDisplay: q.order.durationDisplay,
+    price: q.price, credit: q.credit, gstRate, tax, total: billing.round2(q.amount + tax),
+    startsAt: q.startsAt, endsAt: q.endsAt, note: q.note,
+  };
 };
+
+// @desc    What a plan would cost right now
+// @route   POST /api/restaurant/subscription/quote   { packageId, duration }
+exports.getQuote = handle(async (req, res) => {
+  const restaurant = await ownRestaurant(req);
+  const q = await billing.quote({ restaurant, packageId: req.body.packageId, duration: req.body.duration });
+  const { gstRate } = await billingSettings();
+  res.json({ success: true, data: quoteView(q, gstRate) });
+});
+
+async function startTrial(req, res, restaurant, q) {
+  await billing.activate({ restaurantId: restaurant._id, order: q.order, kind: 'start', isTrial: true, by: who(req) });
+  billing.tellSuperAdmin('Free trial started', `${restaurant.name} started a free trial.`, { restaurantId: restaurant._id });
+  res.json({ success: true, data: { activated: true }, message: `Your free trial is active for ${q.order.durationDays} days` });
+}
+
+/** Uses the invoice already open for this exact choice, or makes one and closes older checkouts. */
+async function checkoutInvoice(restaurant, q, by) {
+  const { gstRate } = await billingSettings();
+  const total = quoteView(q, gstRate).total;
+  const open = await Invoice.findOne({
+    restaurantId: restaurant._id, status: 'issued', kind: q.kind, total,
+    'order.packageId': q.order.packageId, 'order.durationDays': q.order.durationDays, 'order.version': q.order.version,
+  }).sort({ createdAt: -1 });
+  if (open) return open;
+  await billing.voidOpenInvoices(restaurant._id, { source: 'checkout', reason: 'Another plan was chosen', by });
+  return billing.invoiceFromQuote(restaurant, q, { source: 'checkout', by });
+}
+
+function returnUrl(req, invoiceId) {
+  const base = process.env.RESTAURANT_ADMIN_URL || req.headers.origin;
+  return base ? `${base.replace(/\/+$/, '')}/subscription?invoice=${invoiceId}` : undefined;
+}
+
+// @desc    Start paying for a plan on Razorpay
+// @route   POST /api/restaurant/subscription/checkout   { packageId, duration }
+exports.checkout = handle(async (req, res) => {
+  const restaurant = await ownRestaurant(req);
+  await noPendingProof(restaurant._id);
+  const q = await billing.quote({ restaurant, packageId: req.body.packageId, duration: req.body.duration });
+  if (q.isTrial) return startTrial(req, res, restaurant, q);
+  if (q.amount > 0 && !razorpay.isConfigured()) fail(409, 'Online payment is not available yet. Pay by UPI and upload the screenshot instead.', 'RAZORPAY_NOT_SET');
+
+  const invoice = await checkoutInvoice(restaurant, q, who(req));
+  if (invoice.total === 0) {
+    await billing.recordPayment({ invoiceId: invoice._id, method: 'other', by: who(req) });
+    return res.json({ success: true, data: { activated: true, invoiceId: invoice._id }, message: `${q.order.packageName} is active` });
+  }
+  await payLink(req, res, invoice);
+});
+
+async function payLink(req, res, invoice) {
+  const expiresAt = invoice.source === 'checkout' ? new Date(Date.now() + 24 * 60 * 60 * 1000) : undefined;
+  const ready = await billing.ensureLink(invoice, { callbackUrl: returnUrl(req, invoice._id), expiresAt });
+  if (ready.status === 'paid') return res.json({ success: true, data: { activated: true, invoiceId: ready._id }, message: 'This invoice is already paid' });
+  if (!ready.razorpay?.url) fail(409, 'This invoice can no longer be paid. Choose the plan again.');
+  res.json({ success: true, data: { url: ready.razorpay.url, invoiceId: ready._id } });
+}
+
+async function ownInvoice(req) {
+  const invoice = await Invoice.findOne({ _id: req.params.id, restaurantId: req.user.restaurantId });
+  if (!invoice) fail(404, 'Invoice not found');
+  return invoice;
+}
+
+// @desc    Open the payment page of an invoice
+// @route   POST /api/restaurant/subscription/invoices/:id/pay
+exports.payInvoice = handle(async (req, res) => {
+  const invoice = await ownInvoice(req);
+  if (invoice.status === 'void') fail(409, 'This invoice was cancelled');
+  await noPendingProof(req.user.restaurantId);
+  await payLink(req, res, invoice);
+});
+
+// @desc    Check with Razorpay after the restaurant comes back from the payment page
+// @route   POST /api/restaurant/subscription/invoices/:id/verify
+exports.verifyInvoice = handle(async (req, res) => {
+  const invoice = await billing.syncLink(await ownInvoice(req));
+  if (invoice.status === 'paid') await billing.applyInvoice(invoice._id);
+  res.json({ success: true, data: { status: invoice.status, number: invoice.number }, message: invoice.status === 'paid' ? 'Payment received' : 'Payment not received yet' });
+});
+
+// @desc    Pay by UPI and send the screenshot for checking
+// @route   POST /api/restaurant/subscription/payment
+exports.submitPaymentProof = handle(async (req, res) => {
+  const restaurant = await ownRestaurant(req);
+  const restaurantId = restaurant._id;
+  await noPendingProof(restaurantId);
+  const { packageId, duration, durationDays, invoiceId, transactionRef, userNote } = req.body;
+
+  let invoice;
+  if (invoiceId) {
+    invoice = await Invoice.findOne({ _id: invoiceId, restaurantId, status: 'issued' });
+    if (!invoice) fail(404, 'This invoice is no longer open');
+  } else {
+    // The plan and price come from the server. Amounts sent by the browser are ignored.
+    const q = await billing.quote({ restaurant, packageId, duration: duration || durationDays });
+    if (q.isTrial) return startTrial(req, res, restaurant, q);
+    if (!req.file && q.amount > 0) fail(400, 'Please upload your payment screenshot.');
+    invoice = await checkoutInvoice(restaurant, q, who(req));
+    if (invoice.total === 0) {
+      await billing.recordPayment({ invoiceId: invoice._id, method: 'other', by: who(req) });
+      return res.json({ success: true, data: { activated: true }, message: `${q.order.packageName} is active` });
+    }
+  }
+  if (!req.file) fail(400, 'Please upload your payment screenshot.');
+
+  const screenshotUrl = req.file.fileUrl || `/uploads/subscription-proofs/${req.file.filename}`;
+  const graceUntil = new Date(Date.now() + GRACE_WINDOW_HOURS * 60 * 60 * 1000);
+  const renewal = await RenewalRequest.create({
+    restaurantId,
+    restaurantName: restaurant.name,
+    adminName: restaurant.admin?.name || req.user.name,
+    adminEmail: restaurant.admin?.email || req.user.email,
+    adminPhone: restaurant.admin?.phone || restaurant.contact?.phone || '',
+    packageId: invoice.order?.packageId || null,
+    invoiceId: invoice._id,
+    planName: invoice.order?.packageName || invoice.lines[0]?.label || 'Invoice',
+    duration: invoice.order?.duration,
+    durationDays: invoice.order?.durationDays || 30,
+    durationDisplay: invoice.order?.durationDisplay,
+    amount: invoice.total,
+    transactionRef: (transactionRef || '').trim(),
+    screenshotUrl,
+    screenshot: { name: req.file.originalname, size: req.file.size, type: req.file.mimetype, url: screenshotUrl },
+    requestType: { renew: 'renew', upgrade: 'upgrade' }[invoice.kind] || 'buy',
+    userNote: (userNote || '').trim(),
+    graceUntil,
+    status: 'pending',
+  });
+  await Restaurant.updateOne({ _id: restaurantId }, { $set: { 'subscription.graceUntil': graceUntil } });
+
+  sendNotification({
+    recipientType: 'super_admin',
+    category: 'subscription',
+    title: 'New Subscription Payment Proof',
+    message: `${restaurant.name} submitted payment proof of ₹${renewal.amount} for ${renewal.planName}.`,
+    actionUrl: '/subscriptions',
+    metadata: { renewalId: renewal._id, restaurantId, amount: renewal.amount },
+  });
+
+  res.status(201).json({
+    success: true,
+    data: renewal,
+    graceHours: GRACE_WINDOW_HOURS,
+    graceUntil,
+    message: `Screenshot sent. Your service stays on for ${GRACE_WINDOW_HOURS} hours while we check the payment.`,
+  });
+});
 
 // @desc    Raise a support ticket / note regarding subscription
 // @route   POST /api/restaurant/subscription/ticket

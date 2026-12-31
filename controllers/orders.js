@@ -2,6 +2,7 @@ const mongoose = require('mongoose');
 const Order = require('../models/Order');
 const Session = require('../models/Session');
 const Table = require('../models/Table');
+const { getAccess } = require('../services/access');
 const Restaurant = require('../models/Restaurant');
 const Customer = require('../models/Customer');
 const { emitToRestaurant, emitToTable } = require('../socket');
@@ -410,6 +411,9 @@ exports.placePublicOrder = async (req, res) => {
         success: false,
         message: 'This restaurant is currently not accepting new orders.'
       });
+    }
+    if (!(await getAccess(restaurant)).has('live_orders')) {
+      return res.status(403).json({ success: false, code: 'ORDERS_OFF', message: 'Online ordering is not available right now. Please order with the staff.' });
     }
 
     // Geofencing verification (prevent ordering outside restaurant premises)
@@ -1971,6 +1975,9 @@ exports.requestWaiter = async (req, res) => {
     }
 
     const { restaurant, table } = resolved;
+    if (!(await getAccess(restaurant)).has('waiter_request')) {
+      return res.status(403).json({ success: false, code: 'WAITER_OFF', message: 'Calling a waiter from here is not available. Please ask the staff.' });
+    }
     const tableName = table.tableNo || table.tableId || (table.number ? `Table ${table.number}` : 'Table');
 
     // Emit live notification to restaurant staff/dashboard

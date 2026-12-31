@@ -8,6 +8,7 @@ const Package = require('../models/Package');
 const Customer = require('../models/Customer');
 const CustomerReview = require('../models/CustomerReview');
 const MenuItem = require('../models/MenuItem');
+const Payment = require('../models/Payment');
 
 /**
  * Helper to generate month windows for the last N months
@@ -53,6 +54,7 @@ exports.getSuperAdminAnalytics = async (req, res) => {
       totalCustomersCount,
       allReviews,
       allTables,
+      allPayments,
     ] = await Promise.all([
       Restaurant.find({}).lean(),
       Subscription.find({}).lean(),
@@ -65,6 +67,7 @@ exports.getSuperAdminAnalytics = async (req, res) => {
       Customer.countDocuments(),
       CustomerReview.find({}).select('rating status createdAt restaurantId').lean(),
       Table.find({}).select('restaurantId status capacity').lean(),
+      Payment.find({}).select('invoiceId amount receivedAt').lean(),
     ]);
 
     // 2. Restaurant status & subscription breakdown
@@ -85,13 +88,17 @@ exports.getSuperAdminAnalytics = async (req, res) => {
     });
 
     // 3. Platform Subscription Revenue & MRR calculations (100% Real)
-    let confirmedRenewalRevenue = 0;
+    // Money received: every recorded payment, plus proofs confirmed before invoices existed.
+    const receipts = [
+      ...allPayments.map((p) => ({ amount: Number(p.amount) || 0, date: new Date(p.receivedAt) })),
+      ...allRenewalRequests
+        .filter((r) => ['confirmed', 'approved'].includes(r.status) && !r.invoiceId)
+        .map((r) => ({ amount: Number(r.amount) || 0, date: new Date(r.reviewedAt || r.createdAt || r.requestedAt) })),
+    ];
+    const isRunning = (s) => s.status === 'active' && new Date(s.startDate) <= now && new Date(s.endDate) >= now;
     let pendingVerificationCount = 0;
 
     allRenewalRequests.forEach((req) => {
-      if (['confirmed', 'approved'].includes(req.status)) {
-        confirmedRenewalRevenue += Number(req.amount) || 0;
-      }
       if (req.status === 'pending') {
         pendingVerificationCount++;
       }
@@ -99,20 +106,14 @@ exports.getSuperAdminAnalytics = async (req, res) => {
 
     // Calculate MRR from active non-trial subscriptions
     let mrr = 0;
-    let activePaidSubscriptionsRevenue = 0;
     allSubscriptions.forEach((sub) => {
-      if (sub.status === 'active' && Number(sub.price) > 0) {
-        const durationDays = Number(sub.duration) || 30;
-        const monthlyFactor = 30 / Math.max(durationDays, 30);
-        mrr += Math.round(Number(sub.price) * monthlyFactor);
-        activePaidSubscriptionsRevenue += Number(sub.price);
+      // Plans given for free have nothing paid behind them
+      if (isRunning(sub) && Number(sub.price) > 0 && sub.paidValue !== 0) {
+        mrr += Math.round((Number(sub.price) * 30) / Math.max(Number(sub.duration) || 30, 30));
       }
     });
 
-    // Total subscription revenue: sum of confirmed renewal requests + active paid subscriptions (deduplicating if any)
-    const totalPlatformRevenue = confirmedRenewalRevenue > 0
-      ? confirmedRenewalRevenue
-      : activePaidSubscriptionsRevenue;
+    const totalPlatformRevenue = receipts.reduce((sum, r) => sum + r.amount, 0);
 
     // 4. Platform Diner Orders & Gross Merchandise Value (GMV)
     const validOrders = allOrders.filter((o) => o.status !== 'cancelled');
@@ -139,21 +140,7 @@ exports.getSuperAdminAnalytics = async (req, res) => {
 
     // 7. Monthly Revenue & Orders Trends (Last 6 Months - Real DB Data)
     const revenueTrends = months.map((m) => {
-      // Confirmed renewals in this month
-      const monthConfirmedReqs = allRenewalRequests.filter((r) => {
-        const d = new Date(r.createdAt || r.requestedAt);
-        return ['confirmed', 'approved'].includes(r.status) && d >= m.start && d <= m.end;
-      });
-      const renewalAmount = monthConfirmedReqs.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
-
-      // Subscriptions created/paid in this month
-      const monthSubs = allSubscriptions.filter((s) => {
-        const d = new Date(s.createdAt || s.startDate);
-        return d >= m.start && d <= m.end && Number(s.price) > 0;
-      });
-      const subsAmount = monthSubs.reduce((sum, s) => sum + (Number(s.price) || 0), 0);
-
-      const actualSubscriptionRev = renewalAmount > 0 ? renewalAmount : subsAmount;
+      const monthReceipts = receipts.filter((r) => r.date >= m.start && r.date <= m.end);
 
       // Real diner orders and GMV in this month
       const monthOrders = validOrders.filter((o) => {
@@ -165,10 +152,10 @@ exports.getSuperAdminAnalytics = async (req, res) => {
       return {
         month: m.shortLabel,
         fullLabel: m.label,
-        revenue: actualSubscriptionRev,
+        revenue: monthReceipts.reduce((sum, r) => sum + r.amount, 0),
         gmv: monthGmv,
         orders: monthOrders.length,
-        subscriptionsCount: monthConfirmedReqs.length + monthSubs.length,
+        subscriptionsCount: monthReceipts.length,
       };
     });
 
@@ -204,7 +191,7 @@ exports.getSuperAdminAnalytics = async (req, res) => {
       // Count active subscriptions for this package
       const activeCount = allSubscriptions.filter((s) => {
         return (
-          s.status === 'active' &&
+          isRunning(s) &&
           (String(s.packageId) === String(pkg._id) ||
             (s.packageName && s.packageName.toLowerCase() === pkg.name.toLowerCase()))
         );
@@ -213,7 +200,7 @@ exports.getSuperAdminAnalytics = async (req, res) => {
       // Also count from restaurant profiles if not in Subscription model
       const restroMatchCount = allRestaurants.filter((r) => {
         return (
-          r.status === 'active' &&
+          r.status === 'active' && r.subscription?.status !== 'cancelled' && (!r.subscription?.endDate || new Date(r.subscription.endDate) >= now) &&
           (String(r.subscription?.packageId) === String(pkg._id) ||
             (r.subscription?.packageName && r.subscription.packageName.toLowerCase() === pkg.name.toLowerCase()))
         );

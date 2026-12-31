@@ -1,4 +1,5 @@
 const Package = require('../models/Package');
+const { MODULE_KEYS } = require('./modulesCatalog');
 
 const TRIAL_DURATION = {
   key: 'free_trial',
@@ -37,20 +38,8 @@ const STATIC_PACKAGES = [
     maxTables: 15,
     price: 0,
     status: 'active',
-    features: [
-      'qr_menu',
-      'sharp_download',
-      'table_sessions',
-      'waiter_request',
-      'live_orders',
-      'website',
-      'designer_qr',
-      'table_games',
-      'offers_promos',
-      'social_campaign',
-      'wifi_sharing',
-      'google_review',
-    ],
+    features: [...MODULE_KEYS],
+    isTrial: true,
     pricing: [
       {
         duration: 'free_trial',
@@ -63,6 +52,7 @@ const STATIC_PACKAGES = [
   },
   {
     name: 'Starter Plan',
+    isTrial: false,
     description:
       'Essential table QR ordering, live kitchen display, POS bill settlement, and restaurant website for cafes & QSRs',
     maxTables: 10,
@@ -102,6 +92,7 @@ const STATIC_PACKAGES = [
   },
   {
     name: 'Pro Growth Plan',
+    isTrial: false,
     description:
       'Complete dine-in ordering, designer QR standees, table games, promo codes, social campaigns & Google review growth tools',
     maxTables: 35,
@@ -147,6 +138,7 @@ const STATIC_PACKAGES = [
   },
   {
     name: 'Enterprise Plan',
+    isTrial: false,
     description:
       'Full platform suite with multi-staff RBAC roles, GST tax billing & export reports for high-volume venues and chains',
     maxTables: 100,
@@ -195,68 +187,32 @@ const STATIC_PACKAGES = [
 ];
 
 let syncPromise = null;
+let synced = false;
 
 /**
- * Ensures the 4 static packages in MongoDB reflect the current canonical modules
- * and 3/6/12-month billing durations without overwriting admin status toggles once synced.
+ * Adds the starter plans to an empty database and marks older trial plans once.
+ * Never rewrites or switches off a plan the super admin has saved.
  */
-async function ensurePackagesSynced(force = false) {
-  if (syncPromise && !force) return syncPromise;
-
-  syncPromise = (async () => {
-    try {
-      const existing = await Package.find({});
-      const staticNames = new Set(STATIC_PACKAGES.map((p) => p.name));
-
-      // Check if migration/sync is needed (missing static plans, legacy monthly/yearly tiers, or hidden biz_growth)
-      const needsSync =
-        force ||
-        STATIC_PACKAGES.some((sp) => {
-          const match = existing.find((e) => e.name === sp.name);
-          if (!match) return true;
-          const hasLegacyPricing = (match.pricing || []).some(
-            (tier) => tier.duration === 'monthly' || tier.duration === 'yearly'
-          );
-          const hasBizGrowth = (match.features || []).some((f) =>
-            String(f).toLowerCase().includes('biz')
-          );
-          const missingExpectedTiers =
-            sp.price > 0 &&
-            (!match.pricing ||
-              !match.pricing.some((t) => t.duration === '3_months') ||
-              !match.pricing.some((t) => t.duration === '6_months') ||
-              !match.pricing.some((t) => t.duration === '12_months'));
-          return hasLegacyPricing || hasBizGrowth || missingExpectedTiers;
-        });
-
-      if (!needsSync) return;
-
-      for (const pkgDef of STATIC_PACKAGES) {
-        const existingDoc = existing.find((e) => e.name === pkgDef.name);
-        if (existingDoc) {
-          existingDoc.description = pkgDef.description;
-          existingDoc.maxTables = pkgDef.maxTables;
-          existingDoc.features = pkgDef.features;
-          existingDoc.pricing = pkgDef.pricing;
-          existingDoc.price = pkgDef.price;
-          await existingDoc.save();
-        } else {
-          await Package.create(pkgDef);
-        }
+async function ensurePackagesSynced() {
+  if (synced) return;
+  if (!syncPromise) {
+    syncPromise = (async () => {
+      if ((await Package.countDocuments()) === 0) {
+        await Package.insertMany(STATIC_PACKAGES);
+      } else {
+        // Trials used to unlock everything because of their name. Now the plan's own module list
+        // decides, so give older trial plans the full list to keep them working as before.
+        await Package.updateMany(
+          { isTrial: { $exists: false }, price: 0, name: /trial/i },
+          { $set: { isTrial: true }, $addToSet: { features: { $each: MODULE_KEYS } } }
+        );
+        await Package.updateMany({ isTrial: { $exists: false } }, { $set: { isTrial: false } });
       }
-
-      // Deactivate any obsolete non-catalog packages so the 4 static packages remain canonical
-      for (const doc of existing) {
-        if (!staticNames.has(doc.name) && doc.status !== 'inactive') {
-          doc.status = 'inactive';
-          await doc.save();
-        }
-      }
-    } finally {
+      synced = true;
+    })().finally(() => {
       syncPromise = null;
-    }
-  })();
-
+    });
+  }
   return syncPromise;
 }
 

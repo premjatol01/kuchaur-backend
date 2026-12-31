@@ -1,5 +1,8 @@
 const express = require('express');
 const router = express.Router();
+const { protect } = require('../middleware/auth');
+const { roleGuard } = require('../middleware/roleGuard');
+const superAdminOnly = [protect, roleGuard('super_admin')];
 const { paymentQrUploader } = require('../middleware/upload');
 
 const {
@@ -18,6 +21,9 @@ const {
   getPaymentConfig,
   updatePaymentConfig
 } = require('../controllers/subscriptions');
+
+// Plans, payments and tickets of every restaurant: super admin only.
+router.use(superAdminOnly);
 
 router.get('/summary', getSubscriptionSummary);
 

@@ -3,6 +3,7 @@ const router = express.Router();
 
 const { protect } = require('../middleware/auth');
 const { roleGuard } = require('../middleware/roleGuard');
+const { requireFeatureFor } = require('../middleware/featureGuard');
 
 const {
   getTables,
@@ -16,7 +17,7 @@ const {
   deleteQRCode
 } = require('../controllers/restaurantTables');
 
-router.use(protect, roleGuard('restaurant_admin'));
+router.use(protect, roleGuard('restaurant_admin'), requireFeatureFor({ read: ['table_sessions', 'live_orders'], write: ['table_sessions'] }));
 
 // ⚠️ Specific routes MUST come before parameterised /:id routes
 

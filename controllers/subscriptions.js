@@ -1,68 +1,39 @@
-const mongoose = require('mongoose');
 const Subscription = require('../models/Subscription');
 const Restaurant = require('../models/Restaurant');
 const Package = require('../models/Package');
 const RenewalRequest = require('../models/RenewalRequest');
 const SubscriptionTicket = require('../models/SubscriptionTicket');
 const PlatformSettings = require('../models/PlatformSettings');
+const Invoice = require('../models/Invoice');
 const { sendNotification } = require('../utils/notificationHelper');
-const { isFreeTrialPlan, computeTrialEligibility } = require('../utils/trialEligibility');
+const { fail, handle } = require('../utils/httpError');
+const { DAY } = require('../services/access');
+const { sellPlan } = require('../services/sell');
+const {
+  mirrorLedger, orderFor, findTier, createInvoice, recordPayment, voidInvoice, voidOpenInvoices, logEvent, showDate, isTrialPackage,
+} = require('../services/billing');
 
-// Helper to determine real-time status of a subscription
+const who = (req) => req.user?.name || 'Super admin';
+
+// Real status of a subscription row, worked out from its dates
 function computeRealtimeStatus(sub) {
-  if (sub.status === 'cancelled') return 'cancelled';
+  if (['cancelled', 'replaced'].includes(sub.status)) return sub.status;
   const now = new Date();
-  const start = new Date(sub.startDate);
   const end = new Date(sub.endDate);
-  
-  if (start > now) return 'scheduled';
+  if (sub.status === 'scheduled' || new Date(sub.startDate) > now) return 'scheduled';
   if (end < now) return 'expired';
-  
-  const diffDays = Math.ceil((end - now) / (1000 * 60 * 60 * 24));
-  if (diffDays > 0 && diffDays <= 7) return 'expiring';
-  
-  return 'active';
+  return Math.ceil((end - now) / DAY) <= 7 ? 'expiring' : 'active';
 }
 
-// Auto-sync restaurants with subscriptions to ensure every restaurant with active subscription exists in Subscription collection
+// Adds a row for restaurants that have a plan but no row in this list yet
 async function syncMissingSubscriptions() {
   try {
-    const restaurantsWithSub = await Restaurant.find({ 
-      'subscription.packageName': { $exists: true, $ne: '' } 
-    });
-
-    for (const rest of restaurantsWithSub) {
-      const existing = await Subscription.findOne({ restaurantId: rest._id, status: { $ne: 'cancelled' } });
-      if (!existing && rest.subscription?.packageName) {
-        let pkg = null;
-        if (rest.subscription.packageId) {
-          pkg = await Package.findById(rest.subscription.packageId);
-        }
-        if (!pkg) {
-          pkg = await Package.findOne({ name: new RegExp('^' + rest.subscription.packageName + '$', 'i') });
-        }
-
-        const durationDays = Number(rest.subscription.duration) || 30;
-        const start = rest.subscription.startDate ? new Date(rest.subscription.startDate) : new Date();
-        const end = rest.subscription.endDate ? new Date(rest.subscription.endDate) : new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000);
-
-        await Subscription.create({
-          restaurantId: rest._id,
-          restaurantName: rest.name,
-          adminName: rest.admin?.name || '',
-          adminEmail: rest.admin?.email || '',
-          packageId: pkg?._id || rest.subscription.packageId || new mongoose.Types.ObjectId(),
-          packageName: rest.subscription.packageName,
-          duration: durationDays,
-          durationDisplay: rest.subscription.durationDisplay || `${durationDays} Days`,
-          startDate: start,
-          endDate: end,
-          price: rest.subscription.price || pkg?.price || 0,
-          status: rest.subscription.status || 'active',
-          features: pkg?.features || []
-        });
-      }
-    }
+    const listed = await Subscription.distinct('restaurantId', { status: { $ne: 'scheduled' } });
+    const missing = await Restaurant.find({
+      _id: { $nin: listed },
+      'subscription.packageName': { $exists: true, $nin: ['', null] },
+    }).select('_id').lean();
+    for (const { _id } of missing) await mirrorLedger(_id);
   } catch (err) {
     console.warn('Subscription auto-sync warning:', err.message);
   }
@@ -84,21 +55,18 @@ exports.getSubscriptions = async (req, res) => {
       limit = 10 
     } = req.query;
 
-    const query = {};
+    // Rows replaced by a newer plan are history and stay out of this list
+    const query = { status: { $ne: 'replaced' } };
 
     // Search filter
     if (search) {
-      query.$or = [
-        { restaurantName: { $regex: search, $options: 'i' } },
-        { adminName: { $regex: search, $options: 'i' } },
-        { adminEmail: { $regex: search, $options: 'i' } },
-        { packageName: { $regex: search, $options: 'i' } }
-      ];
+      const text = String(search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      query.$and = [{ $or: ['restaurantName', 'adminName', 'adminEmail', 'packageName'].map((field) => ({ [field]: { $regex: text, $options: 'i' } })) }];
     }
 
     // Package filter
     if (pkgFilter) {
-      query.packageName = { $regex: new RegExp(`^${pkgFilter}$`, 'i') };
+      query.packageName = String(pkgFilter);
     }
 
     // Duration filter
@@ -127,10 +95,7 @@ exports.getSubscriptions = async (req, res) => {
       } else if (status === 'cancelled') {
         query.status = 'cancelled';
       } else if (status === 'scheduled') {
-        query.$or = [
-          { status: 'scheduled' },
-          { startDate: { $gt: now } }
-        ];
+        query.status = 'scheduled';
       }
     }
 
@@ -146,7 +111,7 @@ exports.getSubscriptions = async (req, res) => {
       .limit(limitNum);
 
     // Compute summary metrics across all subscriptions
-    const allSubs = await Subscription.find({});
+    const allSubs = await Subscription.find({ status: { $ne: 'replaced' } }).select('status startDate endDate').lean();
     let activeCount = 0;
     let expiringCount = 0;
     let expiredCount = 0;
@@ -230,7 +195,7 @@ exports.getSubscriptionSummary = async (req, res) => {
   try {
     await syncMissingSubscriptions();
 
-    const allSubs = await Subscription.find({});
+    const allSubs = await Subscription.find({ status: { $ne: 'replaced' } }).select('status startDate endDate').lean();
     let activeCount = 0;
     let expiringCount = 0;
     let expiredCount = 0;
@@ -276,355 +241,127 @@ exports.getSubscription = async (req, res) => {
   }
 };
 
-// @desc    Assign subscription to restaurant
+async function restaurantOf(id) {
+  const restaurant = id ? await Restaurant.findById(id) : null;
+  if (!restaurant) fail(404, 'Restaurant not found');
+  return restaurant;
+}
+
+async function rowWithRestaurant(id) {
+  const row = await Subscription.findById(id);
+  if (!row) fail(404, 'Subscription not found');
+  if (row.status === 'replaced') fail(409, 'This plan was replaced by a newer one. Refresh the list.');
+  return { row, restaurant: await restaurantOf(row.restaurantId) };
+}
+
+async function resolvePackageId({ packageId, packageName }) {
+  if (packageId) return packageId;
+  const pkg = packageName
+    ? await Package.findOne({ name: String(packageName) }).collation({ locale: 'en', strength: 2 }).select('_id').lean()
+    : null;
+  if (!pkg) fail(404, 'Package not found');
+  return pkg._id;
+}
+
+/** How the plan is paid, as sent by the super admin forms. */
+const paymentFrom = (body) => ({
+  mode: body.paymentMode || 'paid',
+  method: body.paymentMethod || 'other',
+  reference: String(body.paymentReference || '').trim(),
+  discount: Number(body.discount) || 0,
+  note: String(body.note || '').trim(),
+});
+
+const currentRow = (restaurantId) =>
+  Subscription.findOne({ restaurantId, status: { $nin: ['replaced'] } }).sort({ updatedAt: -1 });
+
+// @desc    Give a restaurant a plan
 // @route   POST /api/subscriptions
-// @access  Private (Super Admin)
-exports.assignSubscription = async (req, res) => {
-  try {
-    const { 
-      restaurantId, 
-      packageId, 
-      packageName, 
-      duration = 30, 
-      durationDisplay, 
-      startDate = new Date(),
-      price = 0
-    } = req.body;
+exports.assignSubscription = handle(async (req, res) => {
+  const restaurant = await restaurantOf(req.body.restaurantId);
+  const packageId = await resolvePackageId(req.body);
+  const { duration, startDate } = req.body;
+  // A plain date from the form means the start of that day in India.
+  const from = startDate && /^\d{4}-\d{2}-\d{2}$/.test(startDate) ? new Date(`${startDate}T00:00:00+05:30`) : startDate;
+  const sold = await sellPlan({ restaurant, packageId, duration, startDate: from, startNow: true, by: who(req), ...paymentFrom(req.body) });
+  res.status(201).json({ success: true, data: await currentRow(restaurant._id), invoice: sold.invoice || null, message: sold.message });
+});
 
-    if (!restaurantId) {
-      return res.status(400).json({ success: false, message: 'Restaurant ID is required' });
-    }
-
-    const restaurant = await Restaurant.findById(restaurantId);
-    if (!restaurant) {
-      return res.status(404).json({ success: false, message: 'Restaurant not found' });
-    }
-
-    // Resolve Package
-    let pkg = null;
-    if (packageId) {
-      pkg = await Package.findById(packageId);
-    }
-    if (!pkg && packageName) {
-      pkg = await Package.findOne({ name: new RegExp('^' + packageName + '$', 'i') });
-    }
-    if (!pkg) {
-      return res.status(404).json({ success: false, message: 'Package not found' });
-    }
-
-    const resolvedPrice = Number(price ?? pkg.price ?? 0);
-    const isTrialAssign = isFreeTrialPlan({ packageName: pkg.name, price: resolvedPrice, duration });
-    if (isTrialAssign) {
-      const eligibility = await computeTrialEligibility(restaurant);
-      if (!eligibility.isEligible) {
-        return res.status(400).json({
-          success: false,
-          code: 'TRIAL_NOT_ELIGIBLE',
-          reason: eligibility.reason,
-          message: eligibility.message
-        });
-      }
-    }
-
-    const durationDays = Number(duration) || 30;
-    const start = new Date(startDate);
-    const end = new Date(start);
-    end.setDate(end.getDate() + durationDays);
-
-    const display =
-      durationDisplay ||
-      (durationDays === 30
-        ? '1 Month Free Trial (30 Days)'
-        : durationDays === 90
-        ? '3 Months (90 Days)'
-        : durationDays === 180
-        ? '6 Months (180 Days)'
-        : durationDays === 365
-        ? '12 Months (1 Year)'
-        : `${durationDays} Days`);
-
-    // Invalidate previous active subscriptions for this restaurant
-    await Subscription.updateMany(
-      { restaurantId: restaurant._id, status: 'active' },
-      { $set: { status: 'cancelled' } }
-    );
-
-    // Create Subscription Document
-    const subscription = await Subscription.create({
-      restaurantId: restaurant._id,
-      restaurantName: restaurant.name,
-      adminName: restaurant.admin?.name || '',
-      adminEmail: restaurant.admin?.email || '',
-      packageId: pkg._id,
-      packageName: pkg.name,
-      duration: durationDays,
-      durationDisplay: display,
-      startDate: start,
-      endDate: end,
-      price: Number(price) || pkg.price || 0,
-      status: 'active',
-      features: pkg.features || []
-    });
-
-    // Sync with Restaurant Document
-    restaurant.subscription = {
-      packageId: pkg._id,
-      packageName: pkg.name,
-      package: pkg.name,
-      duration: String(durationDays),
-      durationDisplay: display,
-      price: Number(price) || pkg.price || 0,
-      status: 'active',
-      startDate: start,
-      endDate: end
-    };
-    if (isTrialAssign) {
-      restaurant.hasUsedFreeTrial = true;
-      restaurant.trialUsedAt = restaurant.trialUsedAt || start;
-    } else if (resolvedPrice > 0) {
-      restaurant.hasPaidHistory = true;
-      restaurant.firstPaidAt = restaurant.firstPaidAt || start;
-    }
-    await restaurant.save();
-
-    res.status(201).json({ 
-      success: true, 
-      data: subscription, 
-      message: `Subscription assigned to ${restaurant.name} successfully` 
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
-  }
-};
-
-// @desc    Renew subscription
+// @desc    Add time to the current plan
 // @route   POST /api/subscriptions/:id/renew
-// @access  Private (Super Admin)
-exports.renewSubscription = async (req, res) => {
-  try {
-    const { duration = 30, durationDays, durationDisplay } = req.body;
-    const daysToAdd = Number(durationDays || duration || 30);
+exports.renewSubscription = handle(async (req, res) => {
+  const { row, restaurant } = await rowWithRestaurant(req.params.id);
+  if (row.status === 'scheduled') fail(409, 'This plan has not started yet');
+  const sold = await sellPlan({
+    restaurant, packageId: row.packageId, duration: req.body.durationDays || req.body.duration, by: who(req), ...paymentFrom(req.body),
+  });
+  res.json({ success: true, data: await currentRow(restaurant._id), invoice: sold.invoice || null, message: sold.message });
+});
 
-    const subscription = await Subscription.findById(req.params.id);
-    if (!subscription) {
-      return res.status(404).json({ success: false, message: 'Subscription not found' });
-    }
-
-    const currentEnd = new Date(subscription.endDate);
-    const now = new Date();
-    // If already expired, start extension from now; otherwise add to current expiration
-    const baseDate = currentEnd > now ? currentEnd : now;
-    const newEnd = new Date(baseDate);
-    newEnd.setDate(newEnd.getDate() + daysToAdd);
-
-    subscription.endDate = newEnd;
-    subscription.duration = (subscription.duration || 0) + daysToAdd;
-    subscription.durationDisplay = durationDisplay || `${subscription.duration} Days`;
-    subscription.status = 'active';
-    await subscription.save();
-
-    // Sync Restaurant Document
-    const restaurant = await Restaurant.findById(subscription.restaurantId);
-    if (restaurant) {
-      if (!restaurant.subscription) restaurant.subscription = {};
-      restaurant.subscription.endDate = newEnd;
-      restaurant.subscription.duration = String(subscription.duration);
-      restaurant.subscription.durationDisplay = subscription.durationDisplay;
-      restaurant.subscription.status = 'active';
-      await restaurant.save();
-    }
-
-    sendNotification({
-      recipientType: 'restaurant',
-      restaurantId: subscription.restaurantId,
-      category: 'subscription',
-      title: 'Subscription Renewed',
-      message: `Your subscription has been extended until ${newEnd.toLocaleDateString()}.`,
-      actionUrl: '/subscription',
-      metadata: { subscriptionId: subscription._id },
-    }).catch((err) => console.error(err?.message));
-
-    res.status(200).json({ 
-      success: true, 
-      data: subscription, 
-      message: 'Subscription renewed successfully' 
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
-  }
-};
-
-// @desc    Change package tier (upgrade/downgrade)
+// @desc    Move to another plan. Starts now unless `atEnd` is sent for a smaller plan.
 // @route   PATCH /api/subscriptions/:id/package
-// @access  Private (Super Admin)
-exports.changePackage = async (req, res) => {
-  try {
-    const { packageName, packageId } = req.body;
+exports.changePackage = handle(async (req, res) => {
+  const { row, restaurant } = await rowWithRestaurant(req.params.id);
+  const packageId = await resolvePackageId(req.body);
+  const target = await Package.findById(packageId).lean();
+  if (!target) fail(404, 'Package not found');
+  const duration = req.body.durationDays || req.body.duration
+    || (target.pricing.find((t) => t.durationDays === row.duration) || target.pricing[0])?.durationDays;
+  const sold = await sellPlan({ restaurant, packageId, duration, startNow: !req.body.atEnd, atEnd: Boolean(req.body.atEnd), by: who(req), ...paymentFrom(req.body) });
+  res.json({ success: true, data: await currentRow(restaurant._id), invoice: sold.invoice || null, message: sold.message });
+});
 
-    const subscription = await Subscription.findById(req.params.id);
-    if (!subscription) {
-      return res.status(404).json({ success: false, message: 'Subscription not found' });
-    }
-
-    let pkg = null;
-    if (packageId) {
-      pkg = await Package.findById(packageId);
-    }
-    if (!pkg && packageName) {
-      pkg = await Package.findOne({ name: new RegExp('^' + packageName + '$', 'i') });
-    }
-    if (!pkg) {
-      return res.status(404).json({ success: false, message: 'Target package not found' });
-    }
-
-    // Sync Restaurant Document
-    const restaurant = await Restaurant.findById(subscription.restaurantId);
-    if (restaurant) {
-      const isTargetTrial = isFreeTrialPlan({ packageName: pkg.name, price: pkg.price });
-      if (isTargetTrial) {
-        const eligibility = await computeTrialEligibility(restaurant);
-        if (!eligibility.isEligible) {
-          return res.status(400).json({
-            success: false,
-            code: 'TRIAL_NOT_ELIGIBLE',
-            reason: eligibility.reason,
-            message: eligibility.message
-          });
-        }
-      }
-    }
-
-    subscription.packageId = pkg._id;
-    subscription.packageName = pkg.name;
-    subscription.features = pkg.features || [];
-    subscription.price = pkg.price || subscription.price || 0;
-    await subscription.save();
-
-    if (restaurant) {
-      if (!restaurant.subscription) restaurant.subscription = {};
-      restaurant.subscription.packageId = pkg._id;
-      restaurant.subscription.packageName = pkg.name;
-      restaurant.subscription.package = pkg.name;
-      restaurant.subscription.price = pkg.price || restaurant.subscription.price || 0;
-      if (Number(pkg.price || 0) > 0) {
-        restaurant.hasPaidHistory = true;
-        restaurant.firstPaidAt = restaurant.firstPaidAt || new Date();
-      }
-      await restaurant.save();
-    }
-
-    sendNotification({
-      recipientType: 'restaurant',
-      restaurantId: subscription.restaurantId,
-      category: 'subscription',
-      title: 'Plan Updated',
-      message: `Your subscription tier has been upgraded to ${pkg.name}.`,
-      actionUrl: '/subscription',
-      metadata: { subscriptionId: subscription._id, planName: pkg.name },
-    }).catch((err) => console.error(err?.message));
-
-    res.status(200).json({ 
-      success: true, 
-      data: subscription, 
-      message: `Package changed to ${pkg.name} successfully` 
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
-  }
-};
-
-// @desc    Cancel subscription
+// @desc    Cancel now, or stop at the end of the paid period with { when: 'end' }
 // @route   PATCH /api/subscriptions/:id/cancel
-// @access  Private (Super Admin)
-exports.cancelSubscription = async (req, res) => {
-  try {
-    const subscription = await Subscription.findById(req.params.id);
-    if (!subscription) {
-      return res.status(404).json({ success: false, message: 'Subscription not found' });
-    }
+exports.cancelSubscription = handle(async (req, res) => {
+  const { row, restaurant } = await rowWithRestaurant(req.params.id);
+  if (row.status === 'cancelled') fail(409, 'This subscription is already cancelled');
 
-    subscription.status = 'cancelled';
-    await subscription.save();
-
-    // Sync Restaurant Document
-    const restaurant = await Restaurant.findById(subscription.restaurantId);
-    if (restaurant && restaurant.subscription) {
-      restaurant.subscription.status = 'cancelled';
-      await restaurant.save();
-    }
-
-    sendNotification({
-      recipientType: 'restaurant',
-      restaurantId: subscription.restaurantId,
-      category: 'subscription',
-      title: 'Subscription Cancelled',
-      message: 'Your subscription has been cancelled. Please contact super admin to reactivate.',
-      actionUrl: '/subscription',
-      metadata: { subscriptionId: subscription._id },
-    }).catch((err) => console.error(err?.message));
-
-    res.status(200).json({ 
-      success: true, 
-      data: subscription, 
-      message: 'Subscription cancelled successfully' 
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+  if (row.status === 'scheduled') {
+    row.status = 'cancelled';
+    await row.save();
+    logEvent(restaurant._id, `${row.packageName} booked for ${showDate(row.startDate)} was cancelled`, who(req));
+    return res.json({ success: true, data: row, message: 'The booked plan is cancelled. Refund the payment separately if one was made.' });
   }
-};
 
-// @desc    Reactivate subscription
+  const atEnd = req.body?.when === 'end';
+  if (atEnd && new Date(row.endDate) <= new Date()) fail(409, 'This plan has already ended');
+  await Restaurant.updateOne(
+    { _id: restaurant._id },
+    { $set: atEnd ? { 'subscription.cancelAtEnd': true } : { 'subscription.status': 'cancelled', 'subscription.graceUntil': null } }
+  );
+  await mirrorLedger(restaurant._id);
+  await voidOpenInvoices(restaurant._id, { reason: 'Subscription cancelled', by: who(req) });
+  const message = atEnd ? `Plan will stop on ${showDate(row.endDate)}` : 'Subscription cancelled';
+  logEvent(restaurant._id, message, who(req));
+  sendNotification({
+    recipientType: 'restaurant', restaurantId: restaurant._id, category: 'subscription',
+    title: atEnd ? 'Plan will not renew' : 'Subscription cancelled',
+    message: atEnd ? `Your plan stays active until ${showDate(row.endDate)}.` : 'Your subscription has been cancelled. Contact KuchAur support to start again.',
+    actionUrl: '/subscription', metadata: { subscriptionId: row._id },
+  });
+  res.json({ success: true, data: await Subscription.findById(row._id), message });
+});
+
+// @desc    Undo a cancellation while paid time is left
 // @route   PATCH /api/subscriptions/:id/reactivate
-// @access  Private (Super Admin)
-exports.reactivateSubscription = async (req, res) => {
-  try {
-    const subscription = await Subscription.findById(req.params.id);
-    if (!subscription) {
-      return res.status(404).json({ success: false, message: 'Subscription not found' });
-    }
-
-    // If past end date, extend by 30 days from now
-    const now = new Date();
-    if (new Date(subscription.endDate) < now) {
-      const newEnd = new Date(now);
-      newEnd.setDate(newEnd.getDate() + 30);
-      subscription.startDate = now;
-      subscription.endDate = newEnd;
-      subscription.duration = 30;
-      subscription.durationDisplay = '1 Month (30 Days)';
-    }
-
-    subscription.status = 'active';
-    await subscription.save();
-
-    // Sync Restaurant Document
-    const restaurant = await Restaurant.findById(subscription.restaurantId);
-    if (restaurant && restaurant.subscription) {
-      restaurant.subscription.status = 'active';
-      restaurant.subscription.endDate = subscription.endDate;
-      restaurant.subscription.startDate = subscription.startDate;
-      await restaurant.save();
-    }
-
-    sendNotification({
-      recipientType: 'restaurant',
-      restaurantId: subscription.restaurantId,
-      category: 'subscription',
-      title: 'Subscription Reactivated! 🎉',
-      message: 'Your subscription is now active again. Enjoy all features!',
-      actionUrl: '/subscription',
-      metadata: { subscriptionId: subscription._id },
-    }).catch((err) => console.error(err?.message));
-
-    res.status(200).json({ 
-      success: true, 
-      data: subscription, 
-      message: 'Subscription reactivated successfully' 
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+exports.reactivateSubscription = handle(async (req, res) => {
+  const { row, restaurant } = await rowWithRestaurant(req.params.id);
+  const sub = restaurant.subscription;
+  if (String(sub?.packageId || '') !== String(row.packageId) || Math.abs(new Date(sub?.startDate || 0) - row.startDate) > DAY) {
+    fail(409, `This is an older plan. ${restaurant.name} is now on ${sub?.packageName || 'no plan'}.`);
   }
-};
+  if (!sub.endDate || new Date(sub.endDate) <= new Date()) fail(409, 'This plan has no paid time left. Use Renew instead.');
+  await Restaurant.updateOne({ _id: restaurant._id }, { $set: { 'subscription.status': 'active', 'subscription.cancelAtEnd': false } });
+  await mirrorLedger(restaurant._id);
+  logEvent(restaurant._id, 'Cancellation undone', who(req));
+  sendNotification({
+    recipientType: 'restaurant', restaurantId: restaurant._id, category: 'subscription',
+    title: 'Subscription active again', message: `Your plan is active until ${showDate(sub.endDate)}.`,
+    actionUrl: '/subscription', metadata: { subscriptionId: row._id },
+  });
+  res.json({ success: true, data: await Subscription.findById(row._id), message: 'Subscription is active again' });
+});
 
 // @desc    Get all payment verification requests (pending / confirmed / rejected)
 // @route   GET /api/subscriptions/payment-requests
@@ -663,146 +400,72 @@ exports.getPaymentRequests = async (req, res) => {
 // @desc    Review payment request (confirm or reject)
 // @route   PATCH /api/subscriptions/payment-requests/:id
 // @access  Private (Super Admin)
-exports.reviewPaymentRequest = async (req, res) => {
-  try {
-    const { status, reviewNote } = req.body;
-    if (!['confirmed', 'rejected', 'approved'].includes(status)) {
-      return res.status(400).json({ success: false, message: 'Invalid status. Must be confirmed or rejected' });
-    }
+exports.reviewPaymentRequest = handle(async (req, res) => {
+  const { status, reviewNote } = req.body;
+  const finalStatus = status === 'approved' ? 'confirmed' : status;
+  if (!['confirmed', 'rejected'].includes(finalStatus)) fail(400, 'Choose confirm or reject');
 
-    const finalStatus = status === 'approved' ? 'confirmed' : status;
-
-    const request = await RenewalRequest.findById(req.params.id);
-    if (!request) {
-      return res.status(404).json({ success: false, message: 'Payment request not found' });
-    }
-
-    request.status = finalStatus;
-    request.reviewNote = reviewNote || '';
-    request.reviewedAt = new Date();
-    request.reviewedBy = req.user?.name || 'Super Admin';
-    await request.save();
-
-    if (finalStatus === 'confirmed') {
-      const restaurant = await Restaurant.findById(request.restaurantId);
-      if (!restaurant) {
-        return res.status(404).json({ success: false, message: 'Restaurant not found' });
-      }
-
-      // Resolve package
-      let pkg = null;
-      if (request.packageId) pkg = await Package.findById(request.packageId);
-      if (!pkg && request.planName) {
-        pkg = await Package.findOne({ name: new RegExp('^' + request.planName + '$', 'i') });
-      }
-
-      const durationDays = Number(request.durationDays || 90);
-      const now = new Date();
-      let start = now;
-      let end = new Date(now);
-      const existingEnd = restaurant.subscription?.endDate ? new Date(restaurant.subscription.endDate) : null;
-      const graceMs = 72 * 60 * 60 * 1000;
-
-      // Extend seamlessly from existing endDate if still active OR if renewed during the 72h grace window
-      if (
-        existingEnd &&
-        request.requestType === 'renew' &&
-        (existingEnd > now || now.getTime() - existingEnd.getTime() <= graceMs)
-      ) {
-        start = new Date(restaurant.subscription.startDate || now);
-        end = new Date(existingEnd);
-        end.setDate(end.getDate() + durationDays);
-      } else {
-        end.setDate(end.getDate() + durationDays);
-      }
-
-      const display =
-        request.durationDisplay ||
-        (durationDays === 30
-          ? '1 Month Free Trial (30 Days)'
-          : durationDays === 90
-          ? '3 Months (90 Days)'
-          : durationDays === 180
-          ? '6 Months (180 Days)'
-          : durationDays === 365
-          ? '12 Months (1 Year)'
-          : `${durationDays} Days`);
-
-      // Invalidate old active subscriptions for this restaurant
-      await Subscription.updateMany(
-        { restaurantId: restaurant._id, status: 'active' },
-        { $set: { status: 'cancelled' } }
-      );
-
-      // Create new active Subscription record
-      await Subscription.create({
-        restaurantId: restaurant._id,
-        restaurantName: restaurant.name,
-        adminName: restaurant.admin?.name || '',
-        adminEmail: restaurant.admin?.email || '',
-        packageId: pkg?._id || restaurant.subscription?.packageId,
-        packageName: pkg?.name || request.planName,
-        duration: durationDays,
-        durationDisplay: display,
-        startDate: start,
-        endDate: end,
-        price: request.amount || pkg?.price || 0,
-        status: 'active',
-        features: pkg?.features || []
-      });
-
-      // Update Restaurant document and clear temporary grace window
-      const confirmedPrice = Number(request.amount || pkg?.price || 0);
-      restaurant.subscription = {
-        packageId: pkg?._id || restaurant.subscription?.packageId,
-        packageName: pkg?.name || request.planName,
-        package: pkg?.name || request.planName,
-        duration: String(durationDays),
-        durationDisplay: display,
-        price: confirmedPrice,
-        status: 'active',
-        startDate: start,
-        endDate: end,
-        graceUntil: null
-      };
-      if (isFreeTrialPlan({ packageName: pkg?.name || request.planName, price: confirmedPrice, duration: request.duration })) {
-        restaurant.hasUsedFreeTrial = true;
-        restaurant.trialUsedAt = restaurant.trialUsedAt || now;
-      } else if (confirmedPrice > 0) {
-        restaurant.hasPaidHistory = true;
-        restaurant.firstPaidAt = restaurant.firstPaidAt || now;
-      }
-      await restaurant.save();
-    } else if (finalStatus === 'rejected') {
-      const restaurant = await Restaurant.findById(request.restaurantId);
-      if (restaurant && restaurant.subscription) {
-        restaurant.subscription.graceUntil = null;
-        await restaurant.save();
-      }
-    }
-
-    sendNotification({
-      recipientType: 'restaurant',
-      restaurantId: request.restaurantId,
-      category: 'subscription',
-      title: finalStatus === 'confirmed' ? 'Subscription Confirmed! 🎉' : 'Payment Verification Update',
-      message:
-        finalStatus === 'confirmed'
-          ? `Your payment for ${request.planName} has been approved and activated.`
-          : `Your payment verification was not approved: ${reviewNote || 'Please contact super admin.'}`,
-      actionUrl: '/subscription',
-      metadata: { renewalId: request._id, status: finalStatus },
-    }).catch((err) => console.error(err?.message));
-
-    res.status(200).json({
-      success: true,
-      data: request,
-      message: `Payment request marked as ${finalStatus} successfully`
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+  // Only one person can review a request, and only once.
+  const request = await RenewalRequest.findOneAndUpdate(
+    { _id: req.params.id, status: 'pending' },
+    { $set: { status: finalStatus, reviewNote: reviewNote || '', reviewedAt: new Date(), reviewedBy: who(req) } },
+    { returnDocument: 'after' }
+  );
+  if (!request) {
+    const existing = await RenewalRequest.findById(req.params.id).select('status');
+    if (!existing) fail(404, 'Payment request not found');
+    fail(409, `This payment was already ${existing.status}`);
   }
-};
+
+  try {
+    if (finalStatus === 'confirmed') await confirmProof(request, who(req));
+    else {
+      await Restaurant.updateOne({ _id: request.restaurantId }, { $set: { 'subscription.graceUntil': null } });
+      const invoice = request.invoiceId && (await Invoice.findById(request.invoiceId));
+      if (invoice?.status === 'issued' && invoice.source === 'checkout') {
+        await voidInvoice(invoice, { reason: 'Payment proof rejected', by: who(req) }).catch((e) => console.warn('[Billing]', e.message));
+      }
+    }
+  } catch (error) {
+    // Nothing was activated, so put the request back in the queue.
+    await RenewalRequest.updateOne({ _id: request._id }, { $set: { status: 'pending' } });
+    throw error;
+  }
+
+  sendNotification({
+    recipientType: 'restaurant',
+    restaurantId: request.restaurantId,
+    category: 'subscription',
+    title: finalStatus === 'confirmed' ? 'Payment confirmed' : 'Payment not confirmed',
+    message: finalStatus === 'confirmed'
+      ? `Your payment for ${request.planName} is confirmed.`
+      : `Your payment could not be confirmed: ${reviewNote || 'please contact KuchAur support.'}`,
+    actionUrl: '/subscription',
+    metadata: { renewalId: request._id, status: finalStatus },
+  });
+
+  res.json({ success: true, data: request, message: finalStatus === 'confirmed' ? 'Payment confirmed and plan updated' : 'Payment rejected' });
+});
+
+async function confirmProof(request, by) {
+  let invoiceId = request.invoiceId;
+  if (!invoiceId) {
+    // Sent before invoices existed: bill exactly what the restaurant was shown and paid.
+    const restaurant = await restaurantOf(request.restaurantId);
+    const pkg = await Package.findById(await resolvePackageId({ packageId: request.packageId || restaurant.subscription?.packageId, packageName: request.planName })).lean();
+    if (!pkg || isTrialPackage(pkg)) fail(409, 'The plan on this request is no longer available. Assign a plan instead.');
+    const tier = findTier(pkg, request.durationDays);
+    const order = orderFor(pkg, { ...tier, price: request.amount });
+    const same = String(restaurant.subscription?.packageId || '') === String(pkg._id);
+    const invoice = await createInvoice({
+      restaurant, kind: same ? 'renew' : 'start', order, source: 'checkout', by,
+      lines: [{ label: `Subscription: ${pkg.name}, ${tier.durationDisplay}`, amount: request.amount }],
+    });
+    invoiceId = invoice._id;
+    await RenewalRequest.updateOne({ _id: request._id }, { $set: { invoiceId } });
+  }
+  await recordPayment({ invoiceId, method: 'upi', reference: request.transactionRef || '', by });
+}
 
 // @desc    Get all subscription support tickets
 // @route   GET /api/subscriptions/tickets

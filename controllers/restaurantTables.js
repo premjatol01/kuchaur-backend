@@ -1,6 +1,7 @@
 const Table = require('../models/Table');
 const QrCode = require('../models/QrCode');
 const QRTemplate = require('../models/QRTemplate');
+const { getAccess } = require('../services/access');
 const Restaurant = require('../models/Restaurant');
 const QRCodeLib = require('qrcode');
 const sharp = require('sharp');
@@ -150,19 +151,13 @@ async function regenerateQRImage(qrDoc, restaurant, tableLabel) {
 
 // ─── TABLES ────────────────────────────────────────────────────────────────
 
-function resolveTableLimit(restaurant) {
-  let maxTables = 15;
-  let planName = restaurant?.subscription?.packageName || '1 Month Free Trial';
-  const pkg = restaurant?.subscription?.packageId;
-  if (pkg && pkg.maxTables) {
-    return { maxTables: pkg.maxTables, planName: pkg.name || planName };
-  }
-  const lower = planName.toLowerCase();
-  if (lower.includes('starter')) maxTables = 10;
-  else if (lower.includes('pro')) maxTables = 35;
-  else if (lower.includes('enterprise')) maxTables = 100;
-  else if (lower.includes('trial')) maxTables = 15;
-  return { maxTables, planName };
+/** Branded templates belong to the Designer QR module. Plain codes are always allowed. */
+async function designerQrRefusal(req) {
+  const id = req.body?.templateId;
+  if (!id || id === 'plain' || id === 'normal' || req.user.role === 'super_admin') return null;
+  const access = req.access || (await getAccess(req.user.restaurantId));
+  if (access.has('designer_qr')) return null;
+  return { success: false, code: 'FEATURE_LOCKED', feature: 'designer_qr', message: 'Designer QR standees are not included in your plan. Choose the plain QR code or upgrade.' };
 }
 
 exports.getTables = async (req, res) => {
@@ -185,12 +180,12 @@ exports.getTables = async (req, res) => {
       ];
     }
 
-    const [tables, totalTables, restaurant] = await Promise.all([
+    const [tables, totalTables, access] = await Promise.all([
       Table.find(query).populate('qrCodeId').sort({ createdAt: -1 }),
       Table.countDocuments({ restaurantId }),
-      Restaurant.findById(restaurantId).populate('subscription.packageId')
+      getAccess(restaurantId)
     ]);
-    const { maxTables, planName } = resolveTableLimit(restaurant);
+    const { maxTables, planName } = access;
 
     res.status(200).json({
       success: true,
@@ -206,9 +201,12 @@ exports.getTables = async (req, res) => {
 
 exports.createTable = async (req, res) => {
   try {
+    const refusal = await designerQrRefusal(req);
+    if (refusal) return res.status(403).json(refusal);
     const restaurantId = req.user.restaurantId;
-    const restaurant = await Restaurant.findById(restaurantId).populate('subscription.packageId');
-    const { maxTables, planName } = resolveTableLimit(restaurant);
+    const restaurant = await Restaurant.findById(restaurantId);
+    const access = await getAccess(restaurant);
+    const { maxTables, planName } = access;
 
     const currentTableCount = await Table.countDocuments({ restaurantId });
 
@@ -345,6 +343,8 @@ exports.createTable = async (req, res) => {
 
 exports.updateTable = async (req, res) => {
   try {
+    const refusal = await designerQrRefusal(req);
+    if (refusal) return res.status(403).json(refusal);
     const { tableId: inputTableId, tableNo: inputTableNo, status, qrCodeId, templateId, capacity, section, shape } = req.body;
 
     const table = await Table.findById(req.params.id);
@@ -479,6 +479,8 @@ exports.getQRCodes = async (req, res) => {
  */
 exports.generateQRCodes = async (req, res) => {
   try {
+    const refusal = await designerQrRefusal(req);
+    if (refusal) return res.status(403).json(refusal);
     const { count = 1, templateId } = req.body;
     const restaurantId = req.user.restaurantId;
 

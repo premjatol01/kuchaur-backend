@@ -90,7 +90,16 @@ const restaurantSchema = new mongoose.Schema({
     },
     startDate: { type: Date },
     endDate: { type: Date },
-    graceUntil: { type: Date, default: null }
+    graceUntil: { type: Date, default: null },
+    // The modules and table limit this restaurant bought. A later plan edit does not change them.
+    terms: {
+      version: { type: Number },
+      features: { type: [String], default: undefined },
+      maxTables: { type: Number }
+    },
+    paidValue: { type: Number },
+    cancelAtEnd: { type: Boolean, default: false },
+    lastInvoiceId: { type: mongoose.Schema.Types.ObjectId, ref: 'Invoice' }
   },
   hasUsedFreeTrial: { type: Boolean, default: false },
   trialUsedAt: { type: Date, default: null },

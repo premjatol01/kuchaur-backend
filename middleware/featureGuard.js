@@ -1,79 +1,46 @@
-const Restaurant = require('../models/Restaurant');
-const Package = require('../models/Package');
+const { getAccess } = require('../services/access');
 
 /**
- * Checks if the authenticated restaurant admin's active subscription includes the required feature.
- * If user is super_admin, access is always granted.
+ * Lets the request through only when the restaurant's plan includes the module.
+ * Pass several keys for data that more than one module reads: any one of them is enough.
  */
-const requireFeature = (featureKey) => {
-  return async (req, res, next) => {
-    try {
-      if (req.user?.role === 'super_admin') {
-        return next();
-      }
+const requireFeature = (...keys) => async (req, res, next) => {
+  try {
+    if (req.user?.role === 'super_admin') return next();
 
-      const restaurantId = req.user?.restaurantId;
-      if (!restaurantId) {
-        return res.status(403).json({
-          success: false,
-          code: 'RESTAURANT_REQUIRED',
-          message: 'No associated restaurant found for this account.'
-        });
-      }
-
-      const restaurant = await Restaurant.findById(restaurantId).populate('subscription.packageId');
-      if (!restaurant) {
-        return res.status(404).json({ success: false, message: 'Restaurant not found' });
-      }
-
-      // 1. Resolve package features
-      let features = [];
-      let planName = restaurant.subscription?.packageName || 'Basic';
-
-      if (restaurant.subscription?.packageId?.features) {
-        features = restaurant.subscription.packageId.features;
-        planName = restaurant.subscription.packageId.name || planName;
-      } else if (restaurant.subscription?.packageName) {
-        const pkg = await Package.findOne({
-          name: new RegExp(`^${restaurant.subscription.packageName}$`, 'i')
-        });
-        if (pkg?.features) {
-          features = pkg.features;
-          planName = pkg.name;
-        }
-      }
-
-      // If restaurant subscription has custom features array or free trial
-      if (restaurant.subscription?.features && Array.isArray(restaurant.subscription.features)) {
-        features = Array.from(new Set([...features, ...restaurant.subscription.features]));
-      }
-
-      // If plan is Free Trial, grant all features by default
-      if (planName.toLowerCase().includes('free trial') || planName.toLowerCase().includes('trial')) {
-        req.restaurantFeatures = features;
-        req.restaurantPlanName = planName;
-        return next();
-      }
-
-      // Check if feature is granted
-      if (!features.includes(featureKey)) {
-        return res.status(403).json({
-          success: false,
-          code: 'FEATURE_LOCKED',
-          feature: featureKey,
-          planName,
-          message: `The '${featureKey}' feature is not included in your ${planName} plan. Please upgrade your subscription to unlock this feature.`
-        });
-      }
-
-      req.restaurantFeatures = features;
-      req.restaurantPlanName = planName;
-      next();
-    } catch (err) {
-      console.error('Feature guard error:', err);
-      res.status(500).json({ success: false, message: err.message });
+    const restaurantId = req.user?.restaurantId;
+    if (!restaurantId) {
+      return res.status(403).json({ success: false, code: 'RESTAURANT_REQUIRED', message: 'No associated restaurant found for this account.' });
     }
-  };
+    if (!req.access) req.access = await getAccess(restaurantId);
+    const access = req.access;
+    if (!access) return res.status(404).json({ success: false, message: 'Restaurant not found' });
+
+    if (keys.some((key) => access.has(key))) {
+      req.restaurantFeatures = access.features;
+      req.restaurantPlanName = access.planName;
+      return next();
+    }
+
+    const m = access.modules.find((x) => x.key === keys[0]);
+    const code = { ended: 'PLAN_ENDED', maintenance: 'MODULE_MAINTENANCE' }[m?.reason] || 'FEATURE_LOCKED';
+    const message = m?.reason === 'plan'
+      ? `${m.name} is not included in your ${access.planName || 'current'} plan. Upgrade to use it.`
+      : `${m?.name || keys[0]}: ${m?.message || 'not available'}`;
+    return res.status(code === 'MODULE_MAINTENANCE' ? 503 : 403).json({
+      success: false, code, feature: keys[0], planName: access.planName, message,
+    });
+  } catch (err) {
+    console.error('Feature guard error:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
 };
 
-module.exports = { requireFeature };
+/** Different modules for reading and for changing data. */
+const requireFeatureFor = ({ read, write }) => {
+  const canRead = requireFeature(...read);
+  const canWrite = requireFeature(...write);
+  return (req, res, next) => (req.method === 'GET' ? canRead : canWrite)(req, res, next);
+};
+
+module.exports = { requireFeature, requireFeatureFor };

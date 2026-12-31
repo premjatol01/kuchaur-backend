@@ -217,24 +217,16 @@ exports.createRestaurant = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Please provide a valid 10-digit admin mobile number without country code' });
     }
 
-    // 3. Subscription package resolution
-    if (data.subscription && (data.subscription.package || data.subscription.packageName)) {
-      const pName = data.subscription.packageName || data.subscription.package;
-      const pkgDoc = await Package.findOne({ name: new RegExp('^' + pName + '\$', 'i') });
-      if (pkgDoc) {
-        data.subscription.packageId = pkgDoc._id;
-        data.subscription.packageName = pkgDoc.name;
-        const resolvedPrice = Number(data.subscription.price ?? pkgDoc.price ?? 0);
-        if (/trial/i.test(pkgDoc.name) || resolvedPrice === 0) {
-          data.hasUsedFreeTrial = true;
-          data.trialUsedAt = new Date();
-        } else if (resolvedPrice > 0) {
-          data.hasPaidHistory = true;
-          data.firstPaidAt = new Date();
-        }
-      }
+    // 3. Plan chosen on the form, given after the restaurant is saved
+    const wanted = data.subscription;
+    delete data.subscription;
+    let plan = null;
+    if (wanted && (wanted.packageId || wanted.package || wanted.packageName)) {
+      const query = wanted.packageId ? { _id: wanted.packageId } : { name: String(wanted.packageName || wanted.package) };
+      plan = await Package.findOne(query).collation({ locale: 'en', strength: 2 }).lean();
+      if (!plan) return res.status(400).json({ success: false, message: 'Package not found' });
     }
-    
+
     // 4. Validate Admin Email Uniqueness & Generate Temp Password
     let tempHashedPassword;
     const existingUser = await User.findOne({ email: data.admin.email });
@@ -267,32 +259,14 @@ exports.createRestaurant = async (req, res) => {
       status: 'inactive'
     });
 
-    // 7. Create Subscription Record in Central Ledger if package assigned
-    if (data.subscription && data.subscription.packageId) {
-      const Subscription = require('../models/Subscription');
-      const pkg = await Package.findById(data.subscription.packageId);
-      const days = Number(data.subscription.durationDays || data.subscription.duration || 30);
-      const start = data.subscription.startDate ? new Date(data.subscription.startDate) : new Date();
-      const end = data.subscription.endDate ? new Date(data.subscription.endDate) : new Date(start.getTime() + days * 24 * 60 * 60 * 1000);
-      
-      await Subscription.create({
-        restaurantId: restaurant._id,
-        restaurantName: restaurant.name,
-        adminName: restaurant.admin?.name || '',
-        adminEmail: restaurant.admin?.email || '',
-        packageId: data.subscription.packageId,
-        packageName: data.subscription.packageName || pkg?.name || 'Basic',
-        duration: days,
-        durationDisplay: data.subscription.durationDisplay || `${days} Days`,
-        startDate: start,
-        endDate: end,
-        price: data.subscription.price || pkg?.price || 0,
-        status: data.subscription.status || 'active',
-        features: pkg?.features || []
-      });
+    // 7. Start the chosen plan. Payment is recorded separately in Subscriptions or Billing.
+    if (plan) {
+      const { sellPlan } = require('../services/sell');
+      const days = Number(wanted.durationDays || wanted.duration) || plan.pricing[0]?.durationDays;
+      await sellPlan({ restaurant, packageId: plan._id, duration: days, startDate: wanted.startDate, mode: 'free', by: req.user?.name || 'Super admin' });
     }
 
-    res.status(201).json({ success: true, data: restaurant });
+    res.status(201).json({ success: true, data: plan ? await Restaurant.findById(restaurant._id) : restaurant });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -456,16 +430,9 @@ exports.updateRestaurant = async (req, res) => {
       );
     }
 
-    // 3. Package resolution
-    if (data.subscription && (data.subscription.package || data.subscription.packageName)) {
-      const pName = data.subscription.packageName || data.subscription.package;
-      const pkgDoc = await Package.findOne({ name: new RegExp('^' + pName + '\$', 'i') });
-      if (pkgDoc) {
-        data.subscription.packageId = pkgDoc._id;
-        data.subscription.packageName = pkgDoc.name;
-      }
-    }
-    
+    // 3. Plans change only through Subscriptions, so the price, dates and history always match
+    delete data.subscription;
+
     if (req.file) {
       data.logo = req.file.fileUrl || (req.file.path?.startsWith('http') ? req.file.path : `/uploads/restaurants/${req.file.filename}`);
     }
@@ -657,8 +624,10 @@ exports.getRestaurantPortfolio = async (req, res) => {
       });
     }
 
-    // Check if restaurant is active
-    if ((restaurant.status && restaurant.status !== 'active') || restaurant.settings?.isActive === false) {
+    // Check if restaurant is active and its plan still includes a website
+    const { getAccess } = require('../services/access');
+    const planHasWebsite = (await getAccess(restaurant)).has('website');
+    if (!planHasWebsite || (restaurant.status && restaurant.status !== 'active') || restaurant.settings?.isActive === false) {
       return res.status(403).json({
         success: false,
         isInactive: true,

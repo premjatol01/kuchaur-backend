@@ -1,5 +1,8 @@
 const express = require('express');
 const router = express.Router();
+const { protect } = require('../middleware/auth');
+const { roleGuard } = require('../middleware/roleGuard');
+const superAdminOnly = [protect, roleGuard('super_admin')];
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
@@ -28,7 +31,7 @@ const upload = multer({ storage: storage });
 
 router.route('/')
   .get(getPlatformSettings)
-  .put(upload.fields([{ name: 'logo', maxCount: 1 }, { name: 'favicon', maxCount: 1 }]), updatePlatformSettings);
+  .put(superAdminOnly, upload.fields([{ name: 'logo', maxCount: 1 }, { name: 'favicon', maxCount: 1 }]), updatePlatformSettings);
 
 router.get('/public', getPlatformSettings);
 

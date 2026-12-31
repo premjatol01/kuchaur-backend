@@ -1,5 +1,8 @@
 const express = require('express');
 const router = express.Router();
+const Invoice = require('../models/Invoice');
+const razorpay = require('../services/razorpay');
+const { syncLink } = require('../services/billing');
 
 /**
  * GET /api/webhook/whatsapp
@@ -50,6 +53,27 @@ router.post('/whatsapp', (req, res) => {
     }
   } catch (err) {
     console.warn('[WhatsApp Webhook] Parsing error:', err.message);
+  }
+});
+
+/**
+ * POST /api/webhook/razorpay
+ * Razorpay calls this when a payment link is paid. The body only says which invoice to look at:
+ * the payment itself is confirmed with Razorpay before anything is switched on.
+ */
+router.post('/razorpay', async (req, res) => {
+  if (!razorpay.validWebhook(req.rawBody, req.headers['x-razorpay-signature'])) {
+    return res.status(400).json({ success: false, message: 'Invalid signature' });
+  }
+  try {
+    const linkId = req.body?.payload?.payment_link?.entity?.id;
+    const invoice = linkId ? await Invoice.findOne({ 'razorpay.linkId': linkId }) : null;
+    if (invoice) await syncLink(invoice);
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[Razorpay Webhook]', err.message);
+    // An error status makes Razorpay send it again later.
+    res.status(500).json({ success: false, message: 'Try again' });
   }
 });
 

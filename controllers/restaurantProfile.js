@@ -1,5 +1,7 @@
 const path = require('path');
 const fs = require('fs');
+const { getAccess } = require('../services/access');
+const { subscriptionView } = require('../services/subscriptionView');
 const Restaurant = require('../models/Restaurant');
 const WebsiteConfig = require('../models/WebsiteConfig');
 
@@ -41,17 +43,9 @@ const buildUrl = (req, filePath) => {
  * The basic `address` field (set by super-admin during creation) is merged
  * as fallback so the restaurant always has something to show.
  */
-const formatProfile = (restaurant, req, tableCount = 0) => {
+const formatProfile = async (restaurant, req, tableCount = 0) => {
+  const access = await getAccess(restaurant);
   const r = restaurant.toObject();
-
-  const pkg = r.subscription?.packageId;
-  const planName = pkg?.name || r.subscription?.packageName || 'Standard';
-  let maxTables = pkg?.maxTables;
-  if (!maxTables) {
-    if (planName.toLowerCase() === 'standard') maxTables = 50;
-    else if (planName.toLowerCase() === 'premium') maxTables = 150;
-    else maxTables = 15;
-  }
 
   // Merge basic address as fallback into detailedAddress fields
   const address = {
@@ -123,25 +117,11 @@ const formatProfile = (restaurant, req, tableCount = 0) => {
     // Read-only subscription info (for the Subscription tab & profile module)
     subscription: {
       ...(r.subscription || {}),
-      packageName: planName,
-      maxTables,
-      features: pkg?.features || [],
-      package: pkg ? {
-        _id: pkg._id,
-        id: pkg._id,
-        name: pkg.name,
-        maxTables: pkg.maxTables,
-        features: pkg.features || [],
-        description: pkg.description || ''
-      } : {
-        name: planName,
-        maxTables,
-        features: []
-      },
+      ...subscriptionView(access),
       tableUsage: {
-        used: tableCount !== undefined ? tableCount : 0,
-        limit: maxTables,
-        remaining: Math.max(0, maxTables - (tableCount || 0))
+        used: tableCount || 0,
+        limit: access.maxTables,
+        remaining: Math.max(0, access.maxTables - (tableCount || 0))
       }
     },
 
@@ -177,7 +157,7 @@ const getProfile = async (req, res) => {
     const Table = require('../models/Table');
     const tableCount = await Table.countDocuments({ restaurantId: req.user.restaurantId });
 
-    res.status(200).json({ success: true, data: formatProfile(restaurant, req, tableCount) });
+    res.status(200).json({ success: true, data: await formatProfile(restaurant, req, tableCount) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -345,7 +325,7 @@ const updateProfile = async (req, res) => {
       );
     }
 
-    res.status(200).json({ success: true, data: formatProfile(updated, req) });
+    res.status(200).json({ success: true, data: await formatProfile(updated, req) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }

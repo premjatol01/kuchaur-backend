@@ -45,7 +45,7 @@ const subscriptionSchema = new mongoose.Schema({
   status: {
     type: String,
     enum: {
-      values: ['active', 'expiring', 'expired', 'cancelled', 'scheduled'],
+      values: ['active', 'expiring', 'expired', 'cancelled', 'scheduled', 'replaced'],
       message: 'Invalid subscription status'
     },
     default: 'active'
@@ -54,7 +54,15 @@ const subscriptionSchema = new mongoose.Schema({
     type: String,
     trim: true,
     maxlength: [100, 'Feature name cannot exceed 100 characters']
-  }]
+  }],
+  maxTables: { type: Number },
+  version: { type: Number },
+  invoiceId: { type: mongoose.Schema.Types.ObjectId, ref: 'Invoice' },
+  cancelAtEnd: { type: Boolean, default: false },
+  // Money paid for startDate to endDate, used for upgrade credit. Kept on scheduled rows too.
+  paidValue: { type: Number }
 }, { timestamps: true });
+
+subscriptionSchema.index({ restaurantId: 1, status: 1 });
 
 module.exports = mongoose.model('Subscription', subscriptionSchema);

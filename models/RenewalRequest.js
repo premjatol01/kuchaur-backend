@@ -25,6 +25,7 @@ const renewalRequestSchema = new mongoose.Schema({
   },
   subscriptionId: { type: mongoose.Schema.Types.ObjectId, ref: 'Subscription' },
   packageId: { type: mongoose.Schema.Types.ObjectId, ref: 'Package' },
+  invoiceId: { type: mongoose.Schema.Types.ObjectId, ref: 'Invoice' },
   planName: {
     type: String,
     required: [true, 'Plan name is required'],

@@ -6,6 +6,7 @@ const fs = require('fs');
 
 const { protect } = require('../middleware/auth');
 const { roleGuard } = require('../middleware/roleGuard');
+const { requireFeature } = require('../middleware/featureGuard');
 
 const {
   getWebsiteConfig,
@@ -32,7 +33,7 @@ const upload = createUploader('website');
 router.post('/public/inquiry/:subdomain', submitPublicInquiry);
 
 // All routes below require valid JWT with role restaurant_admin
-router.use(protect, roleGuard('restaurant_admin'));
+router.use(protect, roleGuard('restaurant_admin'), requireFeature('website'));
 
 // Website Config & Publishing
 router.route('/config')

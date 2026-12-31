@@ -1,5 +1,8 @@
 const express = require('express');
 const router = express.Router();
+const { protect } = require('../middleware/auth');
+const { roleGuard } = require('../middleware/roleGuard');
+const superAdminOnly = [protect, roleGuard('super_admin')];
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
@@ -20,7 +23,7 @@ const { createUploader } = require('../middleware/upload');
 const upload = createUploader('restaurants');
 
 router.route('/bulk/status')
-  .patch(bulkUpdateStatus);
+  .patch(superAdminOnly, bulkUpdateStatus);
 
 // Public Table Verification (Must be before /:id)
 router.route('/verify-table/:subdomain/:tableId')
@@ -32,6 +35,9 @@ router.route('/portfolio/:subdomain')
 
 router.route('/by-subdomain/:subdomain')
   .get(getRestaurantPortfolio);
+
+// Everything below manages restaurants, so it needs a super admin login.
+router.use(superAdminOnly);
 
 router.route('/')
   .get(getRestaurants)

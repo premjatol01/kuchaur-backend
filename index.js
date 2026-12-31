@@ -43,7 +43,13 @@ app.use(cors({
   },
   credentials: true // Important for sending cookies
 }));
-app.use(express.json({ limit: '50mb' }));
+app.use(express.json({
+  limit: '50mb',
+  // Razorpay signs the exact bytes it sends, so keep them for that one route.
+  verify: (req, res, buf) => {
+    if (req.originalUrl.startsWith('/api/webhook/razorpay')) req.rawBody = buf;
+  },
+}));
 // Only parse urlencoded bodies for non-multipart requests so multer handles file upload streams directly
 app.use((req, res, next) => {
   const contentType = req.headers['content-type'] || '';
@@ -101,6 +107,8 @@ app.use('/api/orders', require('./routes/orders'));
 app.use('/api/reviews', require('./routes/reviews'));
 app.use('/api/packages', require('./routes/packages'));
 app.use('/api/subscriptions', require('./routes/subscriptions'));
+app.use('/api/modules', require('./routes/modules'));
+app.use('/api/billing', require('./routes/billing'));
 app.use('/api/cms', require('./routes/cms'));
 app.use('/api/biz-growth', require('./routes/bizGrowth'));
 app.use('/api/notifications', require('./routes/notifications'));
@@ -127,4 +135,5 @@ initSocket(server);
 const PORT = process.env.PORT || 5000;
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Server running in ${process.env.NODE_ENV} mode on port ${PORT}`);
+  require('./jobs/billingJobs').startBillingJobs();
 });

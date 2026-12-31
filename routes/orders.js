@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { protect } = require('../middleware/auth');
+const { requireFeature } = require('../middleware/featureGuard');
 const {
   getPublicTableSession,
   placePublicOrder,
@@ -30,7 +31,7 @@ router.post('/public/session/favorite', toggleSessionFavorite);
 router.post('/public/request-waiter', requestWaiter);
 
 // ─── Protected routes (Restaurant Admin) ──────────────────────────────────
-router.use(protect);
+router.use(protect, requireFeature('live_orders'));
 
 router.get('/', getAdminOrders);
 router.get('/sessions', getAdminSessions);

@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { protect } = require('../middleware/auth');
 const { roleGuard } = require('../middleware/roleGuard');
+const { requireFeatureFor } = require('../middleware/featureGuard');
 
 const {
   getCategories,
@@ -28,7 +29,8 @@ const menuUploader = createUploader('menu');
 router.get('/public/:subdomain', getPublicMenu);
 
 // All admin menu routes require the user to be a restaurant admin
-router.use(protect, roleGuard('restaurant_admin'));
+// Orders and offers also read the menu, so any of these modules may look; only the menu module may edit.
+router.use(protect, roleGuard('restaurant_admin'), requireFeatureFor({ read: ['qr_menu', 'live_orders', 'offers_promos'], write: ['qr_menu'] }));
 
 // Upload Image
 router.post('/upload-image', menuUploader.single('image'), (req, res) => {

@@ -62,11 +62,18 @@ const packageSchema = new mongoose.Schema({
   status: {
     type: String,
     enum: {
-      values: ['active', 'inactive'],
-      message: 'Status must be active or inactive'
+      // draft: being prepared. active: on sale. inactive: retired, existing customers keep it.
+      values: ['draft', 'active', 'inactive'],
+      message: 'Status must be draft, active or inactive'
     },
     default: 'active'
-  }
+  },
+  // Free trial plan: one per restaurant, no payment.
+  isTrial: { type: Boolean, default: undefined },
+  // Goes up when the terms of a plan that is in use change. Older customers keep their version.
+  version: { type: Number, default: 1 },
+  // Set on a plan made for one restaurant only. Hidden from everyone else.
+  restaurantId: { type: mongoose.Schema.Types.ObjectId, ref: 'Restaurant', default: null }
 }, { timestamps: true });
 
 module.exports = mongoose.model('Package', packageSchema);

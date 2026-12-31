@@ -6,6 +6,10 @@ const { proofUploader } = require('../middleware/upload');
 
 const {
   getSubscriptionOverview,
+  getQuote,
+  checkout,
+  payInvoice,
+  verifyInvoice,
   submitPaymentProof,
   createTicket,
   getTickets
@@ -14,6 +18,10 @@ const {
 router.use(protect, roleGuard('restaurant_admin'));
 
 router.get('/', getSubscriptionOverview);
+router.post('/quote', getQuote);
+router.post('/checkout', checkout);
+router.post('/invoices/:id/pay', payInvoice);
+router.post('/invoices/:id/verify', verifyInvoice);
 router.post('/payment', proofUploader.single('screenshot'), submitPaymentProof);
 router.post('/ticket', createTicket);
 router.get('/tickets', getTickets);

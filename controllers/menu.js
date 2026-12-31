@@ -509,23 +509,10 @@ exports.getPublicMenu = async (req, res) => {
       return true;
     });
 
-    // 5. Restrict customer portal features strictly based on restaurant package
-    const Package = require('../models/Package');
-    let packageFeatures = [];
-    let pName = (restaurant.subscription?.packageName || '').toLowerCase();
-
-    if (restaurant.subscription?.packageId) {
-      const pkg = await Package.findById(restaurant.subscription.packageId);
-      if (pkg?.features) packageFeatures = pkg.features;
-      if (pkg?.name) pName = pkg.name.toLowerCase();
-    } else if (restaurant.subscription?.packageName) {
-      const pkg = await Package.findOne({ name: new RegExp(`^${restaurant.subscription.packageName}$`, 'i') });
-      if (pkg?.features) packageFeatures = pkg.features;
-    }
-
-    const isTrial = pName.includes('trial') || pName.includes('free');
-    const isEnterprise = pName.includes('enterprise');
-    const hasFeature = (key) => isTrial || isEnterprise || packageFeatures.includes(key);
+    // 5. Show only the modules this restaurant's plan has switched on
+    const { getAccess } = require('../services/access');
+    const access = await getAccess(restaurant);
+    const hasFeature = access.has;
 
     // Apply strict module restrictions to public response
     const finalOffers = hasFeature('offers_promos') ? offers : [];
@@ -558,7 +545,8 @@ exports.getPublicMenu = async (req, res) => {
           socialLinks: restaurant.socialLinks || {},
           googleReviewLink: finalGoogleReview,
           settings: restaurant.settings || {},
-          packageName: restaurant.subscription?.packageName || 'Starter Plan'
+          packageName: access.planName || 'Starter Plan',
+          acceptingOrders: hasFeature('live_orders')
         },
         categories,
         items,
