@@ -1,3 +1,5 @@
+const { loadMember } = require('../middleware/permissionGuard');
+const { isGstin, cleanGstin } = require('../services/tableBill');
 const path = require('path');
 const fs = require('fs');
 const { getAccess } = require('../services/access');
@@ -108,6 +110,7 @@ const formatProfile = async (restaurant, req, tableCount = 0) => {
       percentage: Number(r.gstSettings?.percentage ?? 5),
       gstNumber: r.gstSettings?.gstNumber || '',
       chargeType: r.gstSettings?.chargeType || 'exclusive',
+      scheme: r.gstSettings?.scheme || 'regular',
     },
 
     floorSections: Array.isArray(r.floorSections) && r.floorSections.length > 0
@@ -162,6 +165,26 @@ const getProfile = async (req, res) => {
     res.status(500).json({ success: false, message: error.message });
   }
 };
+
+/** Tax settings decide what every bill says, so only the owner may change them, and only to a valid state. */
+async function checkGstSettings(body, restaurant, req) {
+  if (!(await loadMember(req)).fullAccess) return { status: 403, message: 'Only the restaurant owner can change GST settings.' };
+  const saved = restaurant.gstSettings?.toObject ? restaurant.gstSettings.toObject() : restaurant.gstSettings || {};
+  const next = { ...saved, ...body.gstSettings };
+  if (next.gstNumber) {
+    next.gstNumber = cleanGstin(next.gstNumber);
+    if (!isGstin(next.gstNumber)) return { status: 400, message: 'Please enter a valid 15-character GSTIN, for example 27ABCDE1234F1Z5.' };
+  }
+  if (next.enabled) {
+    if (!next.gstNumber) return { status: 400, message: 'Enter your GSTIN before switching GST on. Only a registered restaurant may charge GST.' };
+    if (next.scheme !== 'composition' && ![5, 18].includes(Number(next.percentage))) {
+      return { status: 400, message: 'Restaurant GST is 5%, or 18% inside a hotel that counts as specified premises.' };
+    }
+  }
+  const { enabled, percentage, gstNumber, chargeType, scheme } = next;
+  body.gstSettings = Object.fromEntries(Object.entries({ enabled, percentage, gstNumber, chargeType, scheme }).filter(([, v]) => v !== undefined));
+  return null;
+}
 
 /**
  * @desc    Update restaurant profile (partial — any section)
@@ -268,6 +291,11 @@ const updateProfile = async (req, res) => {
     const PROTECTED = ['_id', 'admin', 'subscription', 'createdAt', 'updatedAt'];
     PROTECTED.forEach((f) => delete body[f]);
 
+    if (body.gstSettings) {
+      const problem = await checkGstSettings(body, restaurant, req);
+      if (problem) return res.status(problem.status).json({ success: false, message: problem.message });
+    }
+
     // Ensure establishmentYear is safely cast to Number or null
     if (body.establishmentYear !== undefined) {
       if (body.establishmentYear === '' || body.establishmentYear === null) {
@@ -304,7 +332,7 @@ const updateProfile = async (req, res) => {
     const updated = await Restaurant.findByIdAndUpdate(
       req.user.restaurantId,
       { $set },
-      { new: true, runValidators: true }
+      { returnDocument: 'after', runValidators: true }
     );
 
     const updatedSubdomain = body.website?.subdomain !== undefined ? body.website.subdomain : $set['website.subdomain'];

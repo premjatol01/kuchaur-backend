@@ -2,11 +2,27 @@ const mongoose = require('mongoose');
 const Order = require('../models/Order');
 const Session = require('../models/Session');
 const Table = require('../models/Table');
-const { getAccess } = require('../services/access');
+const Offer = require('../models/Offer');
+const Counter = require('../models/Counter');
 const Restaurant = require('../models/Restaurant');
 const Customer = require('../models/Customer');
+const PlatformSettings = require('../models/PlatformSettings');
+const WebsiteSection = require('../models/WebsiteSection');
+const { getAccess } = require('../services/access');
+const { priceItems } = require('../services/orderPricing');
+const { withTransaction } = require('../utils/withTransaction');
+const { settle, endWithoutPayment, refund, correctPayment } = require('../services/tablePayment');
+const {
+  isCancelled, isCancellable, findOpenSession, openSession, addOrder, editOrder, refresh, broadcast, touchCustomer,
+} = require('../services/tableSession');
+const { activeQty } = require('../services/tableBill');
+const { loadMember } = require('../middleware/permissionGuard');
 const { emitToRestaurant, emitToTable } = require('../socket');
 const { sendNotification } = require('../utils/notificationHelper');
+const { cleanMobile, dinerMobile } = require('../utils/dinerToken');
+const { maskMobile, publicSession, publicOrder, publicOrders } = require('../utils/publicView');
+const { startOfDay, dayKey } = require('../utils/istTime');
+const escapeRegex = require('../utils/escapeRegex');
 
 /**
  * Computes surface distance in meters between two lat/lng coordinates (Haversine formula).
@@ -23,57 +39,62 @@ function calculateHaversineDistance(lat1, lon1, lat2, lon2) {
   return R * c;
 }
 
-/**
- * Finds or creates a customer record for a restaurant and updates visit/spend activity
- */
-async function upsertCustomerForRestaurant({ restaurantId, mobile, name = '', sessionId = null, spend = 0 }) {
-  if (!restaurantId || !mobile) return null;
-  const cleanMobile = String(mobile).replace(/\D/g, '').slice(-10);
-  if (cleanMobile.length !== 10) return null;
+async function resolveRestaurantAndTable(subdomain, tableId) {
+  if (!subdomain || !tableId) return { error: 'Subdomain and Table ID are required.' };
 
-  try {
-    let customer = await Customer.findOne({ restaurantId, mobile: cleanMobile });
-    const now = new Date();
+  const cleanSubdomain = decodeURIComponent(subdomain).trim().toLowerCase();
+  const cleanTableId = decodeURIComponent(tableId).trim();
 
-    if (!customer) {
-      customer = new Customer({
-        restaurantId,
-        mobile: cleanMobile,
-        name: name ? name.trim() : '',
-        totalVisits: 1,
-        totalSpend: Math.max(0, Number(spend) || 0),
-        lastSessionId: sessionId || undefined,
-        sessions: sessionId ? [sessionId] : [],
-        firstVisitAt: now,
-        lastVisitAt: now
-      });
-      await customer.save();
-    } else {
-      if (name && name.trim() && !customer.name) {
-        customer.name = name.trim();
-      }
-      customer.lastVisitAt = now;
-      if (sessionId) {
-        customer.lastSessionId = sessionId;
-        const hasSession = (customer.sessions || []).some(
-          (s) => String(s) === String(sessionId)
-        );
-        if (!hasSession) {
-          customer.sessions.push(sessionId);
-          customer.totalVisits = (customer.totalVisits || 0) + 1;
-        }
-      }
-      if (spend > 0) {
-        customer.totalSpend = (customer.totalSpend || 0) + Number(spend);
-      }
-      await customer.save();
-    }
+  let restaurant = await Restaurant.findOne({
+    'website.subdomain': { $regex: new RegExp(`^${escapeRegex(cleanSubdomain)}$`, 'i') }
+  }).select('-admin.password');
 
-    return customer;
-  } catch (err) {
-    console.error('Error upserting customer for restaurant:', err);
-    return null;
+  if (!restaurant && mongoose.isValidObjectId(cleanSubdomain)) {
+    restaurant = await Restaurant.findById(cleanSubdomain).select('-admin.password');
   }
+
+  if (!restaurant) return { error: `Restaurant '${subdomain}' not found.` };
+  if ((restaurant.status && restaurant.status !== 'active') || restaurant.settings?.isActive === false) {
+    return { error: `Restaurant '${restaurant.name}' is currently inactive.` };
+  }
+
+  let table = null;
+  const isPreview = ['preview', 'dummy', 'test', 'table-preview'].includes(cleanTableId.toLowerCase());
+  if (isPreview) {
+    const existingTable = await Table.findOne({ restaurantId: restaurant._id });
+    if (existingTable) {
+      table = {
+        ...existingTable.toObject(),
+        tableNo: 'Preview Table',
+        tableName: 'Preview Table'
+      };
+    } else {
+      table = {
+        _id: new mongoose.Types.ObjectId(),
+        tableNo: 'Preview Table',
+        tableName: 'Preview Table',
+        status: 'active',
+        restaurantId: restaurant._id
+      };
+    }
+  } else {
+    table = await Table.findOne({
+      restaurantId: restaurant._id,
+      $or: [
+        ...(mongoose.isValidObjectId(cleanTableId) ? [{ _id: cleanTableId }] : []),
+        { tableNo: cleanTableId },
+        { tableNo: { $regex: new RegExp(`^${escapeRegex(cleanTableId)}$`, 'i') } },
+        { tableId: cleanTableId }
+      ]
+    });
+  }
+
+  if (!table) return { error: `Table '${cleanTableId}' not found.` };
+  if (!isPreview && table.status && table.status !== 'active') {
+    return { error: `Table is currently inactive.` };
+  }
+
+  return { restaurant, table, isPreview };
 }
 
 /**
@@ -114,167 +135,91 @@ async function syncSessionAndCustomerFavorites(session, customer) {
   return merged;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Pure calculation helpers (aligned with admin & customer portal expectations)
-// ─────────────────────────────────────────────────────────────────────────────
 
-const getActiveQty = (item) => Math.max(0, (item.quantity || 0) - (item.cancelledQty || 0));
+const tableLabel = (table) => table?.tableNo || table?.tableId || (table?.number ? `Table ${table.number}` : 'Table');
+const tableRef = (table) => ({ _id: table._id, id: table._id, tableNo: tableLabel(table) });
+const cashierName = async (req) => (await loadMember(req)).name || req.user.name || 'Staff';
 
-const isItemCancelled = (item) => getActiveQty(item) <= 0;
-
-const isItemCancellable = (item) => !isItemCancelled(item) && item.status !== 'served';
-
-function deriveOrderStatus(items) {
-  const live = items.filter((item) => !isItemCancelled(item));
-  if (live.length === 0) return 'cancelled';
-  if (live.every((item) => item.status === 'served')) return 'served';
-  if (live.every((item) => item.status === 'pending')) return 'pending';
-  return 'processing';
+/** One place that turns a thrown error into the reply the apps expect. */
+function sendError(res, error, label) {
+  const status = error.status || (error.name === 'ValidationError' || error.name === 'CastError' ? 400 : 500);
+  if (status >= 500) console.error(`${label}:`, error);
+  return res.status(status).json({
+    success: false,
+    message: error.message,
+    ...(error.errorType ? { errorType: error.errorType, items: error.items } : {}),
+    ...(error.extra || {}),
+  });
 }
 
-function recalcOrderDoc(order) {
-  const subtotal = order.items.reduce((sum, item) => sum + (item.price || 0) * getActiveQty(item), 0);
-  const discount = Math.min(order.discount || 0, subtotal);
-  order.subtotal = subtotal;
-  order.discount = discount;
-  order.total = Math.max(0, subtotal - discount);
-  order.status = deriveOrderStatus(order.items);
-  return order;
+/** Sends the maintenance reply and returns true while the platform is switched off. */
+async function underMaintenance(res) {
+  const settings = await PlatformSettings.findOne();
+  if (!settings || !(settings.maintenanceEnabled || settings.platformStatus === 'Maintenance')) return false;
+  res.status(503).json({
+    success: false,
+    isMaintenance: true,
+    message: settings.maintenanceMessage || 'Platform is currently undergoing scheduled maintenance.',
+    platformName: settings.platformName || 'KuchAur',
+    logoUrl: settings.logoUrl || null
+  });
+  return true;
 }
 
-async function recalcSessionDoc(sessionId, dbSession = null) {
-  const query = Session.findById(sessionId);
-  if (dbSession) query.session(dbSession);
-  const session = await query;
-  if (!session) return null;
+const hasOwner = (session) => Boolean(session?.customerMobile && (session.mobileVerified || session.orderIds?.length));
 
-  const ordersQuery = Order.find({ sessionId: session._id });
-  if (dbSession) ordersQuery.session(dbSession);
-  const orders = await ordersQuery;
-  const liveOrders = orders.filter((o) => o.status !== 'cancelled');
+/** Another table where this verified number still has an open bill. */
+async function findOtherTable(restaurantId, mobile, tableId) {
+  if (!mobile) return null;
+  const other = await Session.findOne({ restaurantId, tableId: { $ne: tableId }, customerMobile: mobile, status: 'active', 'orderIds.0': { $exists: true } }).lean();
+  if (!other) return null;
+  const table = await Table.findById(other.tableId).lean();
+  return { sessionId: other._id, tableId: other.tableId, tableName: tableLabel(table), orderCount: other.orderIds.length };
+}
+exports.findOtherTable = findOtherTable;
 
-  const restaurant = await Restaurant.findById(session.restaurantId);
-  const isGstEnabled = Boolean(restaurant?.gstSettings?.enabled);
-  const gstPercentage = Number(restaurant?.gstSettings?.percentage ?? 5);
-  const chargeType = restaurant?.gstSettings?.chargeType || 'exclusive';
+/** Checks that the phone is near the restaurant. Returns the refusal to send, or null. */
+async function locationRefusal(restaurant, body) {
+  const geofence = restaurant.portalSettings?.operations?.geofencing;
+  if (!geofence?.enabled) return null;
 
-  const subtotal = liveOrders.reduce((sum, o) => sum + (o.subtotal || 0), 0);
-  const discount = liveOrders.reduce((sum, o) => sum + (o.discount || 0), 0);
-
-  let gst = 0;
-  let total = 0;
-  if (isGstEnabled && gstPercentage > 0) {
-    if (chargeType === 'inclusive') {
-      gst = Math.round(Math.max(0, subtotal - discount) * (gstPercentage / (100 + gstPercentage)));
-      total = Math.max(0, subtotal - discount);
-    } else {
-      gst = Math.round(Math.max(0, subtotal - discount) * (gstPercentage / 100));
-      total = Math.max(0, subtotal - discount + gst);
+  const section = await WebsiteSection.findOne({ restaurantId: restaurant._id, sectionId: 'map' }).lean();
+  const lat = parseFloat(section?.content?.location?.latitude);
+  const lng = parseFloat(section?.content?.location?.longitude);
+  if (!lat || !lng) {
+    // Nothing to compare with. Orders go on, and the restaurant is told once a day.
+    const first = await Counter.create({ _id: `once:geofence:${restaurant._id}:${dayKey()}`, seq: 1 }).catch(() => null);
+    if (first) {
+      sendNotification({
+        recipientType: 'restaurant', restaurantId: restaurant._id, category: 'system',
+        title: 'Order location check is not working', message: 'The location check is on, but your restaurant has no map location saved. Add it on the website map section.', actionUrl: '/website',
+      }).catch((e) => console.error('Geofence notification error:', e?.message));
     }
-  } else {
-    gst = 0;
-    total = Math.max(0, subtotal - discount);
+    return null;
   }
 
-  const orderWithOffer = liveOrders.find((o) => o.appliedOffer);
-  if (orderWithOffer && !session.appliedOffer) {
-    session.appliedOffer = orderWithOffer.appliedOffer;
+  const customerLat = parseFloat(body.customerLatitude ?? body.latitude);
+  const customerLng = parseFloat(body.customerLongitude ?? body.longitude);
+  if (Number.isNaN(customerLat) || Number.isNaN(customerLng)) {
+    return { errorType: 'LOCATION_REQUIRED', message: 'Please allow device location access to verify you are at the restaurant dining table.' };
   }
-
-  session.subtotal = subtotal;
-  session.discount = discount > 0 ? discount : (session.discount || 0);
-  session.gst = gst;
-  session.total = total;
-  session.orderIds = orders.map((o) => o._id);
-  if (dbSession) {
-    await session.save({ session: dbSession });
-  } else {
-    await session.save();
-  }
-  return session;
+  const distance = calculateHaversineDistance(customerLat, customerLng, lat, lng);
+  const allowed = (Number(geofence.radiusMeters) || 100) + 25; // 25m grace margin for indoor GPS drift
+  if (distance <= allowed) return null;
+  return { errorType: 'OUT_OF_RANGE', message: `You are outside ${restaurant.name}'s dining area (${Math.round(distance)}m away). Dine-in orders can only be placed on-site.` };
 }
 
-async function getNextSessionNumber(restaurantId) {
-  const lastSession = await Session.findOne({ restaurantId })
-    .sort({ createdAt: -1 })
-    .select('sessionNumber');
-  let num = 1000;
-  if (lastSession && lastSession.sessionNumber) {
-    const match = lastSession.sessionNumber.match(/\d+/);
-    if (match) num = parseInt(match[0], 10);
-  }
-  return `#S-${num + 1}`;
+/** Loads the saved favourites of a verified guest into the table, and the table's into the guest. */
+async function mergeFavorites(session, customer) {
+  if (!session || !customer) return;
+  await syncSessionAndCustomerFavorites(session, customer);
 }
 
-async function getNextOrderNumber(restaurantId) {
-  const lastOrder = await Order.findOne({ restaurantId })
-    .sort({ createdAt: -1 })
-    .select('orderNumber');
-  let num = 1000;
-  if (lastOrder && lastOrder.orderNumber) {
-    const match = lastOrder.orderNumber.match(/\d+/);
-    if (match) num = parseInt(match[0], 10);
-  }
-  return `#${num + 1}`;
-}
-
-async function resolveRestaurantAndTable(subdomain, tableId) {
-  if (!subdomain || !tableId) return { error: 'Subdomain and Table ID are required.' };
-
-  const cleanSubdomain = decodeURIComponent(subdomain).trim().toLowerCase();
-  const cleanTableId = decodeURIComponent(tableId).trim();
-
-  let restaurant = await Restaurant.findOne({
-    'website.subdomain': { $regex: new RegExp(`^${cleanSubdomain}$`, 'i') }
-  }).select('-admin.password');
-
-  if (!restaurant && mongoose.isValidObjectId(cleanSubdomain)) {
-    restaurant = await Restaurant.findById(cleanSubdomain).select('-admin.password');
-  }
-
-  if (!restaurant) return { error: `Restaurant '${subdomain}' not found.` };
-  if ((restaurant.status && restaurant.status !== 'active') || restaurant.settings?.isActive === false) {
-    return { error: `Restaurant '${restaurant.name}' is currently inactive.` };
-  }
-
-  let table = null;
-  const isPreview = ['preview', 'dummy', 'test', 'table-preview'].includes(cleanTableId.toLowerCase());
-  if (isPreview) {
-    const existingTable = await Table.findOne({ restaurantId: restaurant._id });
-    if (existingTable) {
-      table = {
-        ...existingTable.toObject(),
-        tableNo: 'Preview Table',
-        tableName: 'Preview Table'
-      };
-    } else {
-      table = {
-        _id: new mongoose.Types.ObjectId(),
-        tableNo: 'Preview Table',
-        tableName: 'Preview Table',
-        status: 'active',
-        restaurantId: restaurant._id
-      };
-    }
-  } else {
-    table = await Table.findOne({
-      restaurantId: restaurant._id,
-      $or: [
-        ...(mongoose.isValidObjectId(cleanTableId) ? [{ _id: cleanTableId }] : []),
-        { tableNo: cleanTableId },
-        { tableNo: { $regex: new RegExp(`^${cleanTableId}$`, 'i') } },
-        { tableId: cleanTableId }
-      ]
-    });
-  }
-
-  if (!table) return { error: `Table '${cleanTableId}' not found.` };
-  if (!isPreview && table.status && table.status !== 'active') {
-    return { error: `Table is currently inactive.` };
-  }
-
-  return { restaurant, table };
-}
+const readChoice = (choice) => {
+  if (!choice || !['auto', 'manual', 'removed'].includes(choice.mode)) return null;
+  const offerId = choice.mode === 'manual' && mongoose.isValidObjectId(choice.offerId) ? choice.offerId : null;
+  return choice.mode === 'manual' && !offerId ? null : { mode: choice.mode, offerId };
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PUBLIC CUSTOMER PORTAL CONTROLLERS
@@ -282,48 +227,18 @@ async function resolveRestaurantAndTable(subdomain, tableId) {
 
 // @route   GET /api/orders/public/session/:subdomain/:tableId
 // @desc    Get active table session and placed orders for customer order portal
-// @access  Public
+// @access  Public (phone numbers are masked)
 exports.getPublicTableSession = async (req, res) => {
   try {
-    const PlatformSettings = require('../models/PlatformSettings');
-    const platformSettings = await PlatformSettings.findOne();
-    if (platformSettings && (platformSettings.maintenanceEnabled || platformSettings.platformStatus === 'Maintenance')) {
-      return res.status(503).json({
-        success: false,
-        isMaintenance: true,
-        message: platformSettings.maintenanceMessage || 'Platform is currently undergoing scheduled maintenance.',
-        platformName: platformSettings.platformName || 'KuchAur',
-        logoUrl: platformSettings.logoUrl || null
-      });
-    }
+    if (await underMaintenance(res)) return undefined;
 
     const { subdomain, tableId } = req.params;
     const resolved = await resolveRestaurantAndTable(subdomain, tableId);
-    if (resolved.error) {
-      return res.status(404).json({ success: false, message: resolved.error });
-    }
+    if (resolved.error) return res.status(404).json({ success: false, message: resolved.error });
+    const { restaurant, table, isPreview } = resolved;
 
-    const { restaurant, table } = resolved;
-
-    const activeSession = await Session.findOne({
-      restaurantId: restaurant._id,
-      tableId: table._id,
-      status: 'active'
-    });
-
-    let orders = [];
-    if (activeSession) {
-      if (activeSession.customerMobile) {
-        const cleanMobile = String(activeSession.customerMobile).replace(/\D/g, '').slice(-10);
-        if (cleanMobile.length === 10) {
-          const customer = await Customer.findOne({ restaurantId: restaurant._id, mobile: cleanMobile });
-          if (customer) {
-            await syncSessionAndCustomerFavorites(activeSession, customer);
-          }
-        }
-      }
-      orders = await Order.find({ sessionId: activeSession._id }).sort({ createdAt: 1 });
-    }
+    const session = isPreview ? null : await findOpenSession(restaurant._id, table._id);
+    const orders = session ? await Order.find({ sessionId: session._id }).sort({ createdAt: 1 }) : [];
 
     return res.status(200).json({
       success: true,
@@ -343,315 +258,93 @@ exports.getPublicTableSession = async (req, res) => {
           googleReviewLink: restaurant.googleReviewLink || '',
           portalSettings: restaurant.portalSettings || {}
         },
-        table: {
-          id: table._id,
-          _id: table._id,
-          tableId: table._id.toString(),
-          tableNo: table.tableNo || table.tableId,
-          tableName: table.tableNo || table.tableId || (table.number ? `Table ${table.number}` : "Table"),
-          name: table.tableNo || table.tableId || (table.number ? `Table ${table.number}` : "Table")
-        },
-        session: activeSession
-          ? {
-              _id: activeSession._id,
-              sessionNumber: activeSession.sessionNumber,
-              status: activeSession.status,
-              paymentStatus: activeSession.paymentStatus,
-              subtotal: activeSession.subtotal,
-              discount: activeSession.discount,
-              gst: activeSession.gst ?? 0,
-              total: activeSession.total,
-              customerMobile: activeSession.customerMobile,
-              customerName: activeSession.customerName || null,
-              customerId: activeSession.customerId || null,
-              appliedOffer: activeSession.appliedOffer || (orders.find((o) => o.appliedOffer)?.appliedOffer) || null,
-              favorites: activeSession.favorites || [],
-              startedAt: activeSession.startedAt
-            }
-          : null,
-        orders
+        table: { ...tableRef(table), tableId: table._id.toString(), tableName: tableLabel(table), name: tableLabel(table) },
+        session: publicSession(session),
+        orders: publicOrders(orders)
       }
     });
   } catch (error) {
-    console.error('Error fetching public table session:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendError(res, error, 'Error fetching public table session');
   }
 };
 
 // @route   POST /api/orders/public/place-order
 // @desc    Place an order from customer order portal (QR Scan)
-// @access  Public
+// @access  Public. The first order at a table needs an OTP-verified number; after that everyone at
+//          the table orders on the same session.
 exports.placePublicOrder = async (req, res) => {
   try {
-    const PlatformSettings = require('../models/PlatformSettings');
-    const platformSettings = await PlatformSettings.findOne();
-    if (platformSettings && (platformSettings.maintenanceEnabled || platformSettings.platformStatus === 'Maintenance')) {
-      return res.status(503).json({
-        success: false,
-        isMaintenance: true,
-        message: platformSettings.maintenanceMessage || 'Platform is currently undergoing scheduled maintenance. Orders cannot be placed at this time.'
-      });
-    }
+    if (await underMaintenance(res)) return undefined;
 
-    const { subdomain, tableId, items, mobile, appliedOffer, discount = 0 } = req.body;
-
-    if (!Array.isArray(items) || items.length === 0) {
-      return res.status(400).json({ success: false, message: 'Cart items are required to place an order.' });
-    }
-
+    const { subdomain, tableId, items } = req.body;
     const resolved = await resolveRestaurantAndTable(subdomain, tableId);
-    if (resolved.error) {
-      return res.status(404).json({ success: false, message: resolved.error });
-    }
+    if (resolved.error) return res.status(404).json({ success: false, message: resolved.error });
+    const { restaurant, table, isPreview } = resolved;
 
-    const { restaurant, table } = resolved;
-
+    if (isPreview) return res.status(400).json({ success: false, errorType: 'PREVIEW', message: 'This is only a preview of the menu. Scan a table QR code to order.' });
     if (restaurant.settings?.acceptOrders === false) {
-      return res.status(400).json({
-        success: false,
-        message: 'This restaurant is currently not accepting new orders.'
-      });
+      return res.status(400).json({ success: false, message: 'This restaurant is currently not accepting new orders.' });
     }
     if (!(await getAccess(restaurant)).has('live_orders')) {
       return res.status(403).json({ success: false, code: 'ORDERS_OFF', message: 'Online ordering is not available right now. Please order with the staff.' });
     }
 
-    // Geofencing verification (prevent ordering outside restaurant premises)
-    const geofence = restaurant.portalSettings?.operations?.geofencing;
-    if (geofence && geofence.enabled) {
-      try {
-        const WebsiteSection = require('../models/WebsiteSection');
-        const mapSec = await WebsiteSection.findOne({ restaurantId: restaurant._id, sectionId: 'map' });
-        const restLat = parseFloat(mapSec?.content?.location?.latitude);
-        const restLng = parseFloat(mapSec?.content?.location?.longitude);
+    let refusal;
+    try {
+      refusal = await locationRefusal(restaurant, req.body);
+    } catch (error) {
+      console.error('Geofence check failed:', error.message);
+      return res.status(503).json({ success: false, errorType: 'LOCATION_CHECK_FAILED', message: 'We could not check your location. Please try again.' });
+    }
+    if (refusal) return res.status(403).json({ success: false, ...refusal });
 
-        if (!isNaN(restLat) && !isNaN(restLng) && restLat !== 0 && restLng !== 0) {
-          const custLat = parseFloat(req.body.customerLatitude ?? req.body.latitude);
-          const custLng = parseFloat(req.body.customerLongitude ?? req.body.longitude);
+    // Names and prices come from the menu, never from the phone.
+    const lines = await priceItems(restaurant._id, items);
+    const verified = dinerMobile(req);
+    const favorites = (Array.isArray(req.body.favorites) ? req.body.favorites : []).map(String).filter((id) => mongoose.isValidObjectId(id)).slice(0, 200);
+    const choice = readChoice(req.body.offerChoice);
 
-          if (isNaN(custLat) || isNaN(custLng)) {
-            return res.status(403).json({
-              success: false,
-              errorType: 'LOCATION_REQUIRED',
-              message: 'Please allow device location access to verify you are at the restaurant dining table.'
-            });
-          }
-
-          const distanceMeters = calculateHaversineDistance(custLat, custLng, restLat, restLng);
-          const allowedRadius = (Number(geofence.radiusMeters) || 100) + 25; // 25m grace margin for indoor GPS drift
-
-          if (distanceMeters > allowedRadius) {
-            return res.status(403).json({
-              success: false,
-              errorType: 'OUT_OF_RANGE',
-              message: `You are outside ${restaurant.name}'s dining area (${Math.round(distanceMeters)}m away). Dine-in orders can only be placed on-site.`
-            });
-          }
-        }
-      } catch (geoErr) {
-        console.warn('Geofence check warning:', geoErr.message);
+    let order = null;
+    let session = null;
+    // The counter may close the table while the order is on its way; then it starts a new session.
+    for (let attempt = 0; attempt < 2 && !order; attempt += 1) {
+      session = await findOpenSession(restaurant._id, table._id);
+      if (!hasOwner(session) && !verified) {
+        return res.status(403).json({ success: false, errorType: 'MOBILE_NOT_VERIFIED', message: 'Please verify your mobile number with OTP before placing your order.' });
+      }
+      if (!session) {
+        session = await openSession(restaurant._id, table._id, {
+          customerMobile: verified, mobileVerified: true, favorites, ...(choice ? { offerMode: choice.mode, offerId: choice.offerId } : {}),
+        });
+      }
+      if (!hasOwner(session)) {
+        session = await Session.findOneAndUpdate(
+          { _id: session._id, status: 'active', $or: [{ customerMobile: null }, { mobileVerified: { $ne: true }, 'orderIds.0': { $exists: false } }] },
+          { $set: { customerMobile: verified, mobileVerified: true } },
+          { returnDocument: 'after' }
+        ) || (await Session.findById(session._id));
+      }
+      const mobile = cleanMobile(session.customerMobile);
+      const customer = await touchCustomer({ restaurantId: restaurant._id, mobile, sessionId: session._id, verified: mobile === verified });
+      if (customer && !session.customerId) {
+        await Session.updateOne({ _id: session._id }, { $set: { customerId: customer._id } });
+      }
+      order = await addOrder({ session, items: lines, source: 'qr', customer: { mobile, customerId: customer?._id || null } });
+      if (order && customer) {
+        await Customer.updateOne({ _id: customer._id }, { $set: { lastOrderAt: new Date() } });
+        await mergeFavorites(await Session.findById(session._id), customer).catch((e) => console.warn('Favourites not merged:', e.message));
       }
     }
+    if (!order) return res.status(409).json({ success: false, errorType: 'TABLE_CLOSED', message: 'This table was just closed. Please try again.' });
 
-    // 1. Mandatory 10-digit mobile number verification
-    const cleanMobile = mobile ? String(mobile).replace(/\D/g, '').slice(-10) : null;
-    if (!cleanMobile || cleanMobile.length !== 10) {
-      return res.status(400).json({
-        success: false,
-        errorType: 'MOBILE_REQUIRED',
-        message: 'A valid 10-digit mobile number is mandatory to place your order.'
-      });
-    }
-
-    // Check if customer mobile is strictly verified via OTP
-    const isMobileVerified = await Customer.exists({ mobile: cleanMobile, isVerified: true });
-    if (!isMobileVerified) {
-      return res.status(403).json({
-        success: false,
-        errorType: 'MOBILE_NOT_VERIFIED',
-        message: 'Please verify your mobile number with OTP before placing your order.'
-      });
-    }
-
-    // 2. Find or create an active Session for this table
-    let session = await Session.findOne({
-      restaurantId: restaurant._id,
-      tableId: table._id,
-      status: 'active'
-    });
-
-    let customer = null;
-
-    if (!session) {
-      const sessionNumber = await getNextSessionNumber(restaurant._id);
-      session = new Session({
-        restaurantId: restaurant._id,
-        tableId: table._id,
-        sessionNumber,
-        status: 'active',
-        paymentStatus: 'pending',
-        customerMobile: cleanMobile,
-        orderIds: [],
-        total: 0,
-        subtotal: 0,
-        gst: 0,
-        discount: 0,
-        startedAt: new Date()
-      });
-      await session.save();
-    } else if (!session.customerMobile || session.customerMobile !== cleanMobile) {
-      session.customerMobile = cleanMobile;
-      await session.save();
-    }
-
-    customer = await upsertCustomerForRestaurant({
-      restaurantId: restaurant._id,
-      mobile: cleanMobile,
-      sessionId: session._id,
-      spend: 0
-    });
-    if (customer && !session.customerId) {
-      session.customerId = customer._id;
-      await session.save();
-    }
-    if (customer) {
-      await syncSessionAndCustomerFavorites(session, customer);
-      customer.lastOrderAt = new Date();
-      await customer.save().catch(() => {});
-    }
-
-    // 2. Prepare order items
-    const orderItems = items.map((item, idx) => ({
-      menuItemId: mongoose.isValidObjectId(item.id || item.menuItemId) ? (item.id || item.menuItemId) : null,
-      name: item.title || item.name || `Item ${idx + 1}`,
-      variantName: item.variantName || item.portion || null,
-      price: Number(item.price) || 0,
-      quantity: Math.max(1, Number(item.quantity) || 1),
-      imageUrl: item.imageUrl || item.image || '',
-      cancelledQty: 0,
-      status: 'pending'
-    }));
-
-    const rawSubtotal = orderItems.reduce((sum, i) => sum + i.price * i.quantity, 0);
-    const effectiveMobile = cleanMobile || session.customerMobile || null;
-    let effectiveAppliedOffer = appliedOffer || null;
-    let numDiscount = Math.min(Number(discount) || 0, rawSubtotal);
-
-    // Requirement: Make sure without phone number offer cannot be applied
-    if ((effectiveAppliedOffer || numDiscount > 0) && (!effectiveMobile || effectiveMobile.length < 10)) {
-      effectiveAppliedOffer = null;
-      numDiscount = 0;
-    }
-
-    // Server-side offer verification and performance tracking
-    if (effectiveAppliedOffer) {
-      try {
-        const Offer = require('../models/Offer');
-        const offerId = effectiveAppliedOffer._id || effectiveAppliedOffer.id;
-        const offerDoc = offerId
-          ? await Offer.findOne({ _id: offerId, restaurantId: restaurant._id, status: 'active' })
-          : await Offer.findOne({ name: effectiveAppliedOffer.name, restaurantId: restaurant._id, status: 'active' });
-
-        if (offerDoc) {
-          let calculatedDiscount = 0;
-          if (offerDoc.type === 'low_traffic' && offerDoc.promotionMode === 'menu_item') {
-            const matchingItem = orderItems.find((item) => {
-              const itemId = item.menuItemId;
-              const itemName = item.name;
-              return (
-                (offerDoc.menuItemId && String(itemId) === String(offerDoc.menuItemId)) ||
-                (offerDoc.menuItemName && itemName && itemName.toLowerCase() === offerDoc.menuItemName.toLowerCase())
-              );
-            });
-            const itemSpend = matchingItem
-              ? (Number(matchingItem.price) || 0) * (Number(matchingItem.quantity) || 1)
-              : 0;
-            if (offerDoc.benefit?.type === 'percentage') {
-              calculatedDiscount = Math.round(((itemSpend * (offerDoc.benefit.value || 0)) / 100) * 100) / 100;
-            } else {
-              calculatedDiscount = Math.min(offerDoc.benefit?.value || 0, itemSpend);
-            }
-          } else {
-            if (offerDoc.benefit?.type === 'percentage') {
-              calculatedDiscount = Math.round(((rawSubtotal * (offerDoc.benefit.value || 0)) / 100) * 100) / 100;
-            } else {
-              calculatedDiscount = Math.min(offerDoc.benefit?.value || 0, rawSubtotal);
-            }
-          }
-
-          numDiscount = Math.min(calculatedDiscount, rawSubtotal);
-          effectiveAppliedOffer = offerDoc.toObject();
-
-          // Increment offer performance stats in database
-          offerDoc.performance = offerDoc.performance || { timesAvailed: 0, totalDiscountGiven: 0 };
-          offerDoc.performance.timesAvailed = (Number(offerDoc.performance.timesAvailed) || 0) + 1;
-          offerDoc.performance.totalDiscountGiven = Math.round(((Number(offerDoc.performance.totalDiscountGiven) || 0) + numDiscount) * 100) / 100;
-          await offerDoc.save().catch((err) => console.warn('Could not increment offer performance:', err.message));
-        } else {
-          effectiveAppliedOffer = null;
-          numDiscount = 0;
-        }
-      } catch (err) {
-        console.warn('Offer verification error:', err.message);
-      }
-    }
-
-    const orderTotal = Math.max(0, rawSubtotal - numDiscount);
-    const orderNumber = await getNextOrderNumber(restaurant._id);
-
-    // 3. Create Order
-    const order = new Order({
-      restaurantId: restaurant._id,
-      sessionId: session._id,
-      tableId: table._id,
-      orderNumber,
-      source: 'qr',
-      customer: {
-        mobile: effectiveMobile,
-        customerId: customer?._id || session.customerId || null
-      },
-      items: orderItems,
-      subtotal: rawSubtotal,
-      discount: numDiscount,
-      total: orderTotal,
-      appliedOffer: effectiveAppliedOffer,
-      status: 'pending',
-      cancellations: []
-    });
-
-    await order.save();
-
-    // 4. Update session
-    session.orderIds.push(order._id);
-    await session.save();
-    await recalcSessionDoc(session._id);
-
-    const updatedSession = await Session.findById(session._id);
-    const allSessionOrders = await Order.find({ sessionId: session._id }).sort({ createdAt: 1 });
-
-    // Broadcast real-time events to restaurant admin and table customers
-    emitToRestaurant(restaurant._id, 'order:created', {
-      order,
-      session: updatedSession,
-      orders: allSessionOrders,
-      table: {
-        _id: table._id,
-        id: table._id,
-        tableNo: table.tableNo || table.tableId
-      }
-    });
-
-    emitToTable(table._id, 'session:updated', {
-      session: updatedSession,
-      orders: allSessionOrders,
-      order
-    });
+    const state = await refresh(session._id);
+    broadcast('order:created', { ...state, order, table: tableRef(table) });
 
     sendNotification({
       recipientType: 'restaurant',
       restaurantId: restaurant._id,
       category: 'order',
-      title: `New Order at ${table.tableNo || table.tableId || 'Table'}`,
+      title: `New Order at ${tableLabel(table)}`,
       message: `${order.items.length} item(s) ordered • Total ₹${order.total || 0}`,
       actionUrl: '/orders',
       metadata: { orderId: order._id, tableId: table._id, total: order.total },
@@ -660,400 +353,180 @@ exports.placePublicOrder = async (req, res) => {
     return res.status(201).json({
       success: true,
       message: 'Order placed successfully!',
-      data: {
-        order,
-        session: updatedSession,
-        orders: allSessionOrders
-      }
+      data: { order: publicOrder(order), session: publicSession(state.session), orders: publicOrders(state.orders) }
     });
   } catch (error) {
-    console.error('Error placing public order:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendError(res, error, 'Error placing public order');
+  }
+};
+
+// @route   POST /api/orders/public/session/offer
+// @desc    Pick another offer for the table's bill, take it off, or go back to the best one
+// @access  Public (table)
+exports.chooseSessionOffer = async (req, res) => {
+  try {
+    const { subdomain, tableId } = req.body;
+    const choice = readChoice(req.body);
+    if (!choice) return res.status(400).json({ success: false, message: 'Please choose an offer.' });
+    const resolved = await resolveRestaurantAndTable(subdomain, tableId);
+    if (resolved.error) return res.status(404).json({ success: false, message: resolved.error });
+    const { restaurant, table, isPreview } = resolved;
+    if (choice.offerId && !(await Offer.exists({ _id: choice.offerId, restaurantId: restaurant._id, status: 'active' }))) {
+      return res.status(404).json({ success: false, message: 'This offer is no longer running.' });
+    }
+
+    const open = isPreview ? null : await findOpenSession(restaurant._id, table._id);
+    if (!open) return res.status(200).json({ success: true, data: { session: null } });
+    await Session.updateOne({ _id: open._id, status: 'active' }, { $set: { offerMode: choice.mode, offerId: choice.offerId } });
+    const state = await refresh(open._id);
+    broadcast('session:updated', state);
+    return res.status(200).json({ success: true, data: { session: publicSession(state.session), orders: publicOrders(state.orders) } });
+  } catch (error) {
+    return sendError(res, error, 'Error choosing offer');
   }
 };
 
 // @route   POST /api/orders/public/change-table
-// @desc    Transfer customer's active table session and orders to a new table
-// @access  Public
+// @desc    Move the guest's open bill to another table
+// @access  Public. Only the verified number that owns the bill can move it.
 exports.changePublicTableSession = async (req, res) => {
   try {
-    const { subdomain, fromTableId, toTableId, mobile } = req.body;
-
+    const { subdomain, fromTableId, toTableId } = req.body;
     if (!subdomain || !toTableId) {
       return res.status(400).json({ success: false, message: 'Subdomain and target table are required.' });
     }
-
-    const cleanMobile = mobile ? String(mobile).replace(/\D/g, '').slice(-10) : null;
-    if (!cleanMobile || cleanMobile.length !== 10) {
-      return res.status(400).json({
-        success: false,
-        errorType: 'MOBILE_REQUIRED',
-        message: 'A valid 10-digit mobile number is required to shift tables.'
-      });
+    const mobile = dinerMobile(req);
+    if (!mobile) {
+      return res.status(403).json({ success: false, errorType: 'MOBILE_NOT_VERIFIED', message: 'Please verify your mobile number with OTP to move your bill to another table.' });
     }
 
-    // Resolve target table and restaurant
-    const resolvedTo = await resolveRestaurantAndTable(subdomain, toTableId);
-    if (resolvedTo.error) {
-      return res.status(404).json({ success: false, message: resolvedTo.error });
-    }
-    const { restaurant, table: toTable } = resolvedTo;
+    const resolved = await resolveRestaurantAndTable(subdomain, toTableId);
+    if (resolved.error) return res.status(404).json({ success: false, message: resolved.error });
+    const { restaurant, table: toTable, isPreview } = resolved;
+    if (isPreview) return res.status(400).json({ success: false, message: 'Please choose a real table.' });
 
-    // Find active session for this customer at this restaurant
-    let session = null;
+    const mine = { restaurantId: restaurant._id, status: 'active', customerMobile: mobile };
+    let source = null;
     if (fromTableId) {
-      const resolvedFrom = await resolveRestaurantAndTable(subdomain, fromTableId);
-      if (!resolvedFrom.error && resolvedFrom.table) {
-        session = await Session.findOne({
-          restaurantId: restaurant._id,
-          tableId: resolvedFrom.table._id,
-          status: 'active',
-          $or: [
-            { customerMobile: cleanMobile },
-            { customerMobile: { $exists: false } },
-            { customerMobile: null }
-          ]
-        });
+      const from = await resolveRestaurantAndTable(subdomain, fromTableId);
+      if (from.table) source = await Session.findOne({ ...mine, tableId: from.table._id });
+    } else {
+      source = (await Session.findOne({ ...mine, tableId: { $ne: toTable._id }, 'orderIds.0': { $exists: true } })) || (await Session.findOne(mine));
+    }
+    if (!source) {
+      return res.status(404).json({ success: false, message: 'Only the person whose number is on the bill can move it. Please ask them or the staff.' });
+    }
+
+    const toName = tableLabel(toTable);
+    const reply = (state, message) => res.status(200).json({
+      success: true, message,
+      data: { session: publicSession(state.session), orders: publicOrders(state.orders), table: { ...tableRef(toTable), tableName: toName } }
+    });
+    if (String(source.tableId) === String(toTable._id)) return reply(await refresh(source._id), `Already on Table ${toName}`);
+
+    const fromTable = await Table.findById(source.tableId);
+    const result = await withTransaction(async (tx) => {
+      const target = await Session.findOne({ restaurantId: restaurant._id, tableId: toTable._id, status: 'active' }).session(tx);
+      const now = new Date();
+      const occupied = target && target.orderIds.length > 0;
+      if (occupied && cleanMobile(target.customerMobile) !== mobile) return { occupied: true };
+
+      const close = (id, mergedInto) => Session.findOneAndUpdate(
+        { _id: id, status: 'active' },
+        { $set: { status: 'completed', paymentStatus: 'not_required', closedAt: now, mergedInto, orderIds: [], subtotal: 0, discount: 0, offerDiscount: 0, staffDiscount: 0, gst: 0, roundOff: 0, total: 0, appliedOffer: null }, $inc: { orderSeq: 1 } },
+        { session: tx }
+      );
+      if (occupied) {
+        // Same guest has a bill on both tables: put everything on the target's bill.
+        if (!(await close(source._id, target._id))) return { gone: true };
+        await Order.updateMany({ sessionId: source._id }, { $set: { sessionId: target._id, tableId: toTable._id } }, { session: tx });
+        await Session.updateOne({ _id: target._id }, { $push: { orderIds: { $each: source.orderIds } }, $inc: { orderSeq: 1 }, $set: { billRequested: false } }, { session: tx });
+        return { sessionId: target._id };
       }
-    }
-
-    if (!session) {
-      // Find any active session of this customer at this restaurant
-      session = await Session.findOne({
-        restaurantId: restaurant._id,
-        customerMobile: cleanMobile,
-        status: 'active'
-      });
-    }
-
-    if (!session) {
-      return res.status(404).json({
-        success: false,
-        message: 'No active dining session found for this mobile number to move.'
-      });
-    }
-
-    // Check if session is already on target table
-    if (String(session.tableId) === String(toTable._id)) {
-      const currentOrders = await Order.find({ sessionId: session._id }).sort({ createdAt: 1 });
-      return res.status(200).json({
-        success: true,
-        message: `Already on Table ${toTable.tableNo || toTable.tableName || ''}`,
-        data: {
-          session,
-          orders: currentOrders,
-          table: {
-            _id: toTable._id,
-            id: toTable._id,
-            tableNo: toTable.tableNo || toTable.tableId,
-            tableName: toTable.tableName || toTable.tableNo || toTable.tableId
-          }
-        }
-      });
-    }
-
-    // Check target table occupancy
-    const existingToSession = await Session.findOne({
-      restaurantId: restaurant._id,
-      tableId: toTable._id,
-      status: 'active'
+      if (target) await close(target._id, source._id);
+      const moved = await Session.findOneAndUpdate({ _id: source._id, status: 'active' }, { $set: { tableId: toTable._id }, $inc: { orderSeq: 1 } }, { session: tx });
+      if (!moved) return { gone: true };
+      await Order.updateMany({ sessionId: source._id }, { $set: { tableId: toTable._id } }, { session: tx });
+      return { sessionId: source._id };
     });
 
-    if (existingToSession && String(existingToSession._id) !== String(session._id)) {
-      const existingOrders = await Order.find({ sessionId: existingToSession._id, status: { $ne: 'cancelled' } });
-      const existingCleanMobile = existingToSession.customerMobile
-        ? String(existingToSession.customerMobile).replace(/\D/g, '').slice(-10)
-        : null;
-
-      if (existingOrders.length > 0 && existingCleanMobile && existingCleanMobile !== cleanMobile) {
-        return res.status(400).json({
-          success: false,
-          errorType: 'TABLE_OCCUPIED',
-          message: `Table ${toTable.tableNo || toTable.tableId} is currently occupied by another customer. Please choose an available table or ask staff.`
-        });
-      }
-
-      // If target table has an empty session without orders, remove it
-      if (existingOrders.length === 0) {
-        await Session.deleteOne({ _id: existingToSession._id });
-      }
+    if (result.occupied) {
+      return res.status(400).json({ success: false, errorType: 'TABLE_OCCUPIED', message: `Table ${toName} is currently occupied by another customer. Please choose an available table or ask staff.` });
     }
+    if (result.gone) return res.status(409).json({ success: false, message: 'This bill was just closed.' });
 
-    const fromTable = await Table.findById(session.tableId);
-    const fromTableName = fromTable?.tableNo || fromTable?.tableName || 'Previous Table';
-    const toTableName = toTable.tableNo || toTable.tableName || 'New Table';
-
-    // Transfer session to new table
-    session.tableId = toTable._id;
-    if (!session.customerMobile) {
-      session.customerMobile = cleanMobile;
-    }
-    await session.save();
-
-    // Transfer all orders of this session to new table
-    await Order.updateMany(
-      { sessionId: session._id },
-      { $set: { tableId: toTable._id } }
-    );
-
-    await recalcSessionDoc(session._id);
-    const updatedSession = await Session.findById(session._id);
-    const allSessionOrders = await Order.find({ sessionId: session._id }).sort({ createdAt: 1 });
-
-    // Real-time broadcasts
-    emitToRestaurant(restaurant._id, 'session:updated', {
-      session: updatedSession,
-      orders: allSessionOrders,
-      table: {
-        _id: toTable._id,
-        id: toTable._id,
-        tableNo: toTable.tableNo || toTable.tableId
-      }
-    });
-
-    emitToRestaurant(restaurant._id, 'order:updated', {
-      session: updatedSession,
-      orders: allSessionOrders,
-      table: {
-        _id: toTable._id,
-        id: toTable._id,
-        tableNo: toTable.tableNo || toTable.tableId
-      }
-    });
-
-    if (fromTable) {
-      emitToTable(fromTable._id, 'table:shifted', {
-        toTableId: toTable._id,
-        toTableName
-      });
-    }
-
-    emitToTable(toTable._id, 'session:updated', {
-      session: updatedSession,
-      orders: allSessionOrders
-    });
+    const state = await refresh(result.sessionId);
+    broadcast('session:updated', { ...state, table: tableRef(toTable) });
+    if (fromTable) emitToTable(fromTable._id, 'table:shifted', { toTableId: toTable._id, toTableName: toName });
 
     sendNotification({
       recipientType: 'restaurant',
       restaurantId: restaurant._id,
       category: 'order',
-      title: `Table Shift: ${fromTableName} ➔ ${toTableName}`,
-      message: `Customer (${cleanMobile}) shifted to ${toTableName}. ${allSessionOrders.length} order(s) transferred.`,
+      title: `Table Shift: ${tableLabel(fromTable)} ➔ ${toName}`,
+      message: `Customer (${maskMobile(mobile)}) shifted to ${toName}. ${state.orders.length} order(s) on the bill.`,
       actionUrl: '/orders',
-      metadata: { sessionId: session._id, fromTableId: fromTable?._id, toTableId: toTable._id }
+      metadata: { sessionId: result.sessionId, fromTableId: fromTable?._id, toTableId: toTable._id }
     }).catch((err) => console.error('Notification error:', err?.message));
 
-    return res.status(200).json({
-      success: true,
-      message: `Table moved to ${toTableName}! Your orders have been shifted.`,
-      data: {
-        session: updatedSession,
-        orders: allSessionOrders,
-        table: {
-          _id: toTable._id,
-          id: toTable._id,
-          tableNo: toTable.tableNo || toTable.tableId,
-          tableName: toTable.tableName || toTable.tableNo || toTable.tableId
-        }
-      }
-    });
+    return reply(state, `Table moved to ${toName}! Your orders have been shifted.`);
   } catch (error) {
-    console.error('Error shifting table session:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendError(res, error, 'Error shifting table session');
   }
 };
 
 // @route   POST /api/orders/public/session/sync-customer
-// @desc    Sync customer mobile number with active table session and track customer activity in Customer collection
-// @access  Public
+// @desc    Link the verified guest to the table, unless someone already owns the bill
+// @access  Public. Needs the token from the OTP check.
 exports.syncCustomerToSession = async (req, res) => {
   try {
-    const { subdomain, tableId, sessionId, mobile, name, appliedOffer, discount } = req.body;
-
+    const mobile = dinerMobile(req);
     if (!mobile) {
-      return res.status(400).json({ success: false, message: 'Mobile number is required' });
+      return res.status(403).json({ success: false, errorType: 'MOBILE_NOT_VERIFIED', message: 'Please verify your mobile number with OTP first.' });
     }
+    const resolved = await resolveRestaurantAndTable(req.body.subdomain, req.body.tableId);
+    if (resolved.error) return res.status(404).json({ success: false, message: resolved.error });
+    const { restaurant, table, isPreview } = resolved;
+    const name = String(req.body.name || '').trim().slice(0, 100);
 
-    const cleanMobile = String(mobile).replace(/\D/g, '').slice(-10);
-    if (cleanMobile.length !== 10) {
-      return res.status(400).json({ success: false, message: 'Please provide a valid 10-digit mobile number' });
+    let session = isPreview ? null : await findOpenSession(restaurant._id, table._id);
+    if (session && !hasOwner(session)) {
+      session = await Session.findOneAndUpdate(
+        { _id: session._id, status: 'active' },
+        { $set: { customerMobile: mobile, mobileVerified: true, ...(name ? { customerName: name } : {}) } },
+        { returnDocument: 'after' }
+      ) || session;
     }
-
-    let restaurant = null;
-    let table = null;
-
-    if (subdomain && tableId) {
-      const resolved = await resolveRestaurantAndTable(subdomain, tableId);
-      if (!resolved.error) {
-        restaurant = resolved.restaurant;
-        table = resolved.table;
-      }
-    }
-
-    let session = null;
-    if (sessionId && mongoose.isValidObjectId(sessionId)) {
-      session = await Session.findById(sessionId);
-      if (session && !restaurant) {
-        restaurant = await Restaurant.findById(session.restaurantId);
-      }
-      if (session && !table) {
-        table = await Table.findById(session.tableId);
-      }
-    }
-
-    if (!session && restaurant && table) {
-      session = await Session.findOne({
-        restaurantId: restaurant._id,
-        tableId: table._id,
-        status: 'active'
-      });
-    }
-
-    if (!session && restaurant && table) {
-      // Create new active session if none exists yet
-      const sessionNumber = await getNextSessionNumber(restaurant._id);
-      session = new Session({
-        restaurantId: restaurant._id,
-        tableId: table._id,
-        sessionNumber,
-        status: 'active',
-        paymentStatus: 'pending',
-        customerMobile: cleanMobile,
-        customerName: name ? name.trim() : null,
-        orderIds: [],
-        total: 0,
-        subtotal: 0,
-        discount: 0,
-        startedAt: new Date()
-      });
+    const owns = cleanMobile(session?.customerMobile) === mobile;
+    // Scanning alone is not a visit, so the customer record starts with the first order.
+    const customer = owns
+      ? await touchCustomer({ restaurantId: restaurant._id, mobile, name, sessionId: session._id, verified: true })
+      : await Customer.findOne({ restaurantId: restaurant._id, mobile });
+    if (owns) {
+      if (!session.customerId) session.customerId = customer._id;
+      await mergeFavorites(session, customer);
       await session.save();
-    }
-
-    if (!session || !restaurant) {
-      return res.status(404).json({
-        success: false,
-        message: 'Could not find an active table session or restaurant.'
-      });
-    }
-
-    // 1. Upsert customer in Customer collection for this restaurant
-    const customer = await upsertCustomerForRestaurant({
-      restaurantId: restaurant._id,
-      mobile: cleanMobile,
-      name: name ? name.trim() : '',
-      sessionId: session._id,
-      spend: 0
-    });
-
-    // 2. Synchronize favorites between session and customer profile
-    if (customer) {
-      await syncSessionAndCustomerFavorites(session, customer);
-    }
-
-    // 3. Link customer & offer to Session
-    session.customerMobile = cleanMobile;
-    if (customer) {
-      session.customerId = customer._id;
-    }
-    if (name && name.trim()) {
-      session.customerName = name.trim();
-    }
-    if (appliedOffer) {
-      session.appliedOffer = appliedOffer;
-    }
-    if (discount && Number(discount) > 0) {
-      session.discount = Number(discount);
-    }
-    await session.save();
-
-    // 4. Retroactively sync customer mobile onto all orders in this session
-    await Order.updateMany(
-      { sessionId: session._id, $or: [{ 'customer.mobile': null }, { 'customer.mobile': '' }] },
-      {
-        $set: {
-          'customer.mobile': cleanMobile,
-          'customer.customerId': customer?._id || null,
-          'customer.name': name ? name.trim() : undefined
-        }
-      }
-    );
-
-    // 5. Real-time broadcast to table and restaurant admin
-    if (table) {
-      emitToTable(table._id, 'session:customer_synced', {
-        tableId: table._id,
-        sessionNumber: session.sessionNumber,
-        customerMobile: cleanMobile,
-        customerName: session.customerName,
-        appliedOffer: session.appliedOffer || null,
-        discount: session.discount || 0,
-        favorites: session.favorites || []
-      });
-
-      emitToTable(table._id, 'session:favorites_updated', {
-        sessionId: session._id,
-        favorites: session.favorites || []
-      });
-    }
-
-    emitToRestaurant(restaurant._id, 'session:customer_synced', {
-      tableId: session.tableId,
-      sessionNumber: session.sessionNumber,
-      customerMobile: cleanMobile,
-      customerName: session.customerName,
-      customerVisits: customer?.totalVisits || 1,
-      appliedOffer: session.appliedOffer || null
-    });
-
-    // Check if customer has an active session with orders on another table at this restaurant
-    let otherActiveTable = null;
-    try {
-      const otherSession = await Session.findOne({
-        restaurantId: restaurant._id,
-        tableId: { $ne: session.tableId },
-        customerMobile: cleanMobile,
-        status: 'active'
-      });
-      if (otherSession && Array.isArray(otherSession.orderIds) && otherSession.orderIds.length > 0) {
-        const oTable = await Table.findById(otherSession.tableId);
-        otherActiveTable = {
-          sessionId: otherSession._id,
-          tableId: otherSession.tableId,
-          tableName: oTable?.tableNo || oTable?.tableName || 'Previous Table',
-          orderCount: otherSession.orderIds.length
-        };
-      }
-    } catch (checkErr) {
-      console.warn('Error checking other active session:', checkErr?.message);
+      // Orders the staff took before the guest gave a number belong to this guest too.
+      await Order.updateMany({ sessionId: session._id, 'customer.mobile': { $in: [null, ''] } }, { $set: { 'customer.mobile': mobile, 'customer.customerId': customer._id } });
+      broadcast('session:updated', await refresh(session._id));
+      emitToTable(table._id, 'session:favorites_updated', { sessionId: session._id, favorites: session.favorites || [] });
     }
 
     return res.status(200).json({
       success: true,
-      message: 'Mobile number synced with active session successfully',
+      message: 'Mobile number verified for this table',
       data: {
-        sessionId: session._id,
-        sessionNumber: session.sessionNumber,
-        customerMobile: session.customerMobile,
-        customerName: session.customerName,
-        appliedOffer: session.appliedOffer || null,
-        discount: session.discount || 0,
-        favorites: session.favorites || [],
-        otherActiveTable,
-        customer: customer
-          ? {
-              id: customer._id,
-              mobile: customer.mobile,
-              name: customer.name,
-              totalVisits: customer.totalVisits,
-              totalSpend: customer.totalSpend,
-              isRepeatCustomer: customer.totalVisits > 1
-            }
-          : null
+        sessionId: session?._id || null,
+        session: publicSession(session),
+        sessionNumber: session?.sessionNumber || null,
+        ownsSession: owns,
+        favorites: session?.favorites?.length ? session.favorites : customer?.favorites || [],
+        otherActiveTable: isPreview ? null : await findOtherTable(restaurant._id, mobile, table._id),
+        customer: customer ? { id: customer._id, name: customer.name, totalVisits: customer.totalVisits, isRepeatCustomer: customer.totalVisits > 1 } : null
       }
     });
   } catch (error) {
-    console.error('Error syncing customer to session:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendError(res, error, 'Error syncing customer to session');
   }
 };
 
@@ -1062,140 +535,89 @@ exports.syncCustomerToSession = async (req, res) => {
 // @access  Public
 exports.toggleSessionFavorite = async (req, res) => {
   try {
-    const { subdomain, tableId, sessionId, itemId } = req.body;
+    const { subdomain, tableId, itemId } = req.body;
+    if (!itemId) return res.status(400).json({ success: false, message: 'Item ID is required' });
+    const id = String(itemId).trim().slice(0, 60);
 
-    if (!itemId) {
-      return res.status(400).json({ success: false, message: 'Item ID is required' });
+    const resolved = await resolveRestaurantAndTable(subdomain, tableId);
+    if (resolved.error) return res.status(404).json({ success: false, message: resolved.error });
+    const session = resolved.isPreview ? null : await findOpenSession(resolved.restaurant._id, resolved.table._id);
+    // Liking a dish does not open a table. The phone keeps it and sends it with the first order.
+    if (!session) return res.status(200).json({ success: true, data: { sessionId: null, persisted: false } });
+
+    const isFavorite = !(session.favorites || []).map(String).includes(id);
+    const change = isFavorite ? { $addToSet: { favorites: id } } : { $pull: { favorites: id } };
+    const updated = await Session.findOneAndUpdate({ _id: session._id }, change, { returnDocument: 'after' });
+    const mobile = cleanMobile(session.customerMobile);
+    if (mobile) await Customer.updateOne({ restaurantId: session.restaurantId, mobile }, change);
+
+    const data = { sessionId: session._id, favorites: updated.favorites, isFavorite };
+    emitToTable(session.tableId, 'session:favorites_updated', { ...data, itemId: id });
+    return res.status(200).json({ success: true, data: { ...data, persisted: true } });
+  } catch (error) {
+    return sendError(res, error, 'Error toggling session favorite');
+  }
+};
+
+// @route   POST /api/orders/public/request-waiter
+// @desc    Customer calls the staff, or asks for the bill, from a table
+// @access  Public
+exports.requestWaiter = async (req, res) => {
+  try {
+    const { subdomain, tableId } = req.body;
+    if (!subdomain || !tableId) {
+      return res.status(400).json({ success: false, message: 'Subdomain and Table ID are required.' });
+    }
+    const serviceType = String(req.body.serviceType || 'General Help').trim().slice(0, 80);
+    const note = String(req.body.note || '').trim().slice(0, 300);
+
+    const resolved = await resolveRestaurantAndTable(subdomain, tableId);
+    if (resolved.error) return res.status(404).json({ success: false, message: resolved.error });
+    const { restaurant, table, isPreview } = resolved;
+    if (isPreview) return res.status(400).json({ success: false, errorType: 'PREVIEW', message: 'This is only a preview of the menu.' });
+
+    const wantsBill = req.body.billRequest === true || /\b(bill|pay|payment)\b/i.test(serviceType);
+    const access = await getAccess(restaurant);
+    // Asking for the bill is part of ordering, so it works without the waiter module.
+    if (!access.has('waiter_request') && !(wantsBill && access.has('live_orders'))) {
+      return res.status(403).json({ success: false, code: 'WAITER_OFF', message: 'Calling a waiter from here is not available. Please ask the staff.' });
     }
 
-    const cleanItemId = String(itemId).trim();
-    let restaurant = null;
-    let table = null;
-
-    if (subdomain && tableId) {
-      const resolved = await resolveRestaurantAndTable(subdomain, tableId);
-      if (!resolved.error) {
-        restaurant = resolved.restaurant;
-        table = resolved.table;
-      }
-    }
-
-    let session = null;
-    if (sessionId && mongoose.isValidObjectId(sessionId)) {
-      session = await Session.findById(sessionId);
+    const tableName = tableLabel(table);
+    let billRequested = false;
+    if (wantsBill) {
+      const session = await Session.findOneAndUpdate(
+        { restaurantId: restaurant._id, tableId: table._id, status: 'active', 'orderIds.0': { $exists: true } },
+        { $set: { billRequested: true, billedAt: new Date() } },
+        { returnDocument: 'after' }
+      );
       if (session) {
-        if (!restaurant) restaurant = await Restaurant.findById(session.restaurantId);
-        if (!table) table = await Table.findById(session.tableId);
+        billRequested = true;
+        broadcast('session:updated', { session, orders: await Order.find({ sessionId: session._id }).sort({ createdAt: 1 }) });
       }
     }
 
-    if (!session && restaurant && table) {
-      session = await Session.findOne({
-        restaurantId: restaurant._id,
-        tableId: table._id,
-        status: 'active'
-      });
-    }
+    emitToRestaurant(restaurant._id, 'waiter:requested', { tableId: table._id, tableNo: tableName, tableName, serviceType, note, billRequested, requestedAt: new Date() });
 
-    // If no active session exists yet for this table, create one!
-    if (!session && restaurant && table) {
-      const sessionNumber = await getNextSessionNumber(restaurant._id);
-      session = new Session({
-        restaurantId: restaurant._id,
-        tableId: table._id,
-        sessionNumber,
-        status: 'active',
-        paymentStatus: 'pending',
-        customerMobile: null,
-        orderIds: [],
-        total: 0,
-        subtotal: 0,
-        discount: 0,
-        gst: 0,
-        favorites: [cleanItemId],
-        startedAt: new Date()
-      });
-      await session.save();
-
-      // Emit to table room so any other customers scanning this QR code sync instantly
-      emitToTable(table._id, 'session:favorites_updated', {
-        sessionId: session._id,
-        favorites: session.favorites,
-        itemId: cleanItemId,
-        isFavorite: true
-      });
-
-      return res.status(200).json({
-        success: true,
-        data: {
-          sessionId: session._id,
-          favorites: session.favorites,
-          isFavorite: true
-        }
-      });
-    }
-
-    if (!session) {
-      return res.status(404).json({
-        success: false,
-        message: 'Could not find or create an active table session.'
-      });
-    }
-
-    // Toggle cleanItemId in session.favorites
-    const currentFavorites = (session.favorites || []).map(String);
-    const isCurrentlyFav = currentFavorites.includes(cleanItemId);
-    let updatedFavorites = [];
-    let isFavorite = false;
-
-    if (isCurrentlyFav) {
-      updatedFavorites = currentFavorites.filter((id) => id !== cleanItemId);
-      isFavorite = false;
-    } else {
-      updatedFavorites = [...currentFavorites, cleanItemId];
-      isFavorite = true;
-    }
-
-    session.favorites = updatedFavorites;
-    await session.save();
-
-    // If customer mobile is associated with the session, update Customer.favorites in DB
-    if (session.customerMobile) {
-      const cleanMobile = String(session.customerMobile).replace(/\D/g, '').slice(-10);
-      if (cleanMobile.length === 10) {
-        if (isFavorite) {
-          await Customer.updateOne(
-            { restaurantId: session.restaurantId, mobile: cleanMobile },
-            { $addToSet: { favorites: cleanItemId } }
-          );
-        } else {
-          await Customer.updateOne(
-            { restaurantId: session.restaurantId, mobile: cleanMobile },
-            { $pull: { favorites: cleanItemId } }
-          );
-        }
-      }
-    }
-
-    // Real-time broadcast to all customers at this table
-    emitToTable(session.tableId, 'session:favorites_updated', {
-      sessionId: session._id,
-      favorites: session.favorites,
-      itemId: cleanItemId,
-      isFavorite
-    });
+    sendNotification({
+      recipientType: 'restaurant',
+      restaurantId: restaurant._id,
+      category: 'waiter_call',
+      title: billRequested ? `${tableName} asked for the bill` : `Service Call from ${tableName}`,
+      message: `${serviceType}${note ? `: "${note}"` : ''}`,
+      actionUrl: billRequested ? '/pos-settlement' : '/tables',
+      metadata: { tableId: table._id, serviceType },
+    }).catch((err) => console.error('Waiter notification error:', err?.message));
 
     return res.status(200).json({
       success: true,
-      data: {
-        sessionId: session._id,
-        favorites: session.favorites,
-        isFavorite
-      }
+      message: billRequested
+        ? `Your bill for ${tableName} has been asked for. Please pay at the counter.`
+        : `Staff has been notified for ${tableName}. A waiter will assist you shortly!`,
+      data: { billRequested }
     });
   } catch (error) {
-    console.error('Error toggling session favorite:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendError(res, error, 'Error requesting waiter assistance');
   }
 };
 
@@ -1208,25 +630,12 @@ exports.toggleSessionFavorite = async (req, res) => {
 // @access  Protected
 exports.getAdminOrders = async (req, res) => {
   try {
-    const restaurantId = req.user.restaurantId;
     const { status, sessionId, tableId, today } = req.query;
-
-    const query = { restaurantId };
-
-    if (status) {
-      query.status = status;
-    }
-    if (sessionId && mongoose.isValidObjectId(sessionId)) {
-      query.sessionId = sessionId;
-    }
-    if (tableId && mongoose.isValidObjectId(tableId)) {
-      query.tableId = tableId;
-    }
-    if (today === 'true') {
-      const startOfDay = new Date();
-      startOfDay.setHours(0, 0, 0, 0);
-      query.createdAt = { $gte: startOfDay };
-    }
+    const query = { restaurantId: req.user.restaurantId };
+    if (status) query.status = String(status);
+    if (sessionId && mongoose.isValidObjectId(sessionId)) query.sessionId = sessionId;
+    if (tableId && mongoose.isValidObjectId(tableId)) query.tableId = tableId;
+    if (today === 'true') query.createdAt = { $gte: startOfDay() };
 
     const orders = await Order.find(query)
       .populate('tableId', 'tableNo tableId number')
@@ -1235,8 +644,7 @@ exports.getAdminOrders = async (req, res) => {
 
     return res.status(200).json({ success: true, count: orders.length, data: orders });
   } catch (error) {
-    console.error('Error fetching admin orders:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendError(res, error, 'Error fetching admin orders');
   }
 };
 
@@ -1245,33 +653,24 @@ exports.getAdminOrders = async (req, res) => {
 // @access  Protected
 exports.getAdminSessions = async (req, res) => {
   try {
-    const restaurantId = req.user.restaurantId;
     const { status, search } = req.query;
-
-    const query = { restaurantId };
-    if (status) {
-      query.status = status;
-    }
+    // Sessions joined into another table's bill hold nothing of their own.
+    const query = { restaurantId: req.user.restaurantId, mergedInto: null };
+    if (status) query.status = String(status);
 
     const sessions = await Session.find(query)
       .populate('tableId', 'tableNo tableId number section capacity status')
       .populate('orderIds')
       .sort({ startedAt: -1 });
 
-    let filtered = sessions;
-    if (search && search.trim()) {
-      const term = search.trim().toLowerCase();
-      filtered = sessions.filter((s) => {
-        const tableLabel = (s.tableId?.tableNo || s.tableId?.tableId || '').toLowerCase();
-        const sessionNum = (s.sessionNumber || '').toLowerCase();
-        return tableLabel.includes(term) || sessionNum.includes(term);
-      });
-    }
+    const term = String(search || '').trim().toLowerCase();
+    const filtered = term
+      ? sessions.filter((s) => [s.tableId?.tableNo || s.tableId?.tableId, s.sessionNumber, s.billNumber].some((v) => String(v || '').toLowerCase().includes(term)))
+      : sessions;
 
     return res.status(200).json({ success: true, count: filtered.length, data: filtered });
   } catch (error) {
-    console.error('Error fetching admin sessions:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendError(res, error, 'Error fetching admin sessions');
   }
 };
 
@@ -1281,141 +680,58 @@ exports.getAdminSessions = async (req, res) => {
 exports.createAdminManualOrder = async (req, res) => {
   try {
     const restaurantId = req.user.restaurantId;
-    const { tableId, items, customer, discount = 0 } = req.body;
+    const { tableId, items, customer } = req.body;
+    if (!tableId) return res.status(400).json({ success: false, message: 'Table is required.' });
 
-    if (!tableId) {
-      return res.status(400).json({ success: false, message: 'Table is required.' });
-    }
-    if (!Array.isArray(items) || items.length === 0) {
-      return res.status(400).json({ success: false, message: 'Items are required.' });
-    }
-
-    const trimmedCustomerName = customer?.name ? String(customer.name).trim() : '';
-    if (trimmedCustomerName.length > 100) {
-      return res.status(400).json({ success: false, message: 'Customer name cannot exceed 100 characters.' });
-    }
-    if (customer?.mobile) {
-      const mobileDigits = String(customer.mobile).replace(/\D/g, '');
-      if (mobileDigits.length !== 10 || !/^[6-9]\d{9}$/.test(mobileDigits)) {
-        return res.status(400).json({ success: false, message: 'Customer mobile must be a valid 10-digit mobile number.' });
-      }
-    }
-    for (const item of items) {
-      const qty = Number(item.quantity);
-      if (!Number.isInteger(qty) || qty < 1 || qty > 1000) {
-        return res.status(400).json({ success: false, message: 'Each item quantity must be between 1 and 1,000.' });
-      }
+    const name = String(customer?.name || '').trim();
+    if (name.length > 100) return res.status(400).json({ success: false, message: 'Customer name cannot exceed 100 characters.' });
+    const digits = String(customer?.mobile || '').replace(/\D/g, '');
+    if (digits && !/^[6-9]\d{9}$/.test(digits)) {
+      return res.status(400).json({ success: false, message: 'Customer mobile must be a valid 10-digit mobile number.' });
     }
 
     const table = await Table.findOne({ _id: tableId, restaurantId });
-    if (!table) {
-      return res.status(404).json({ success: false, message: 'Table not found.' });
-    }
+    if (!table) return res.status(404).json({ success: false, message: 'Table not found.' });
+    if (table.status === 'inactive') return res.status(400).json({ success: false, message: 'This table is inactive. Activate it before adding an order.' });
 
-    // Find or create active session
-    let session = await Session.findOne({ restaurantId, tableId: table._id, status: 'active' });
-    const cleanCustomerMobile = customer?.mobile ? String(customer.mobile).replace(/\D/g, '').slice(-10) : null;
-    let customerDoc = null;
-
-    if (!session) {
-      const sessionNumber = await getNextSessionNumber(restaurantId);
-      session = new Session({
-        restaurantId,
-        tableId: table._id,
-        sessionNumber,
-        status: 'active',
-        paymentStatus: 'pending',
-        customerMobile: cleanCustomerMobile || null,
-        customerName: customer?.name ? String(customer.name).trim() : null,
-        orderIds: [],
-        subtotal: 0,
-        discount: 0,
-        gst: 0,
-        total: 0,
-        startedAt: new Date()
-      });
-      await session.save();
-    } else if (cleanCustomerMobile && !session.customerMobile) {
-      session.customerMobile = cleanCustomerMobile;
-      if (customer?.name) session.customerName = String(customer.name).trim();
-      await session.save();
-    }
-
-    if (cleanCustomerMobile && cleanCustomerMobile.length === 10) {
-      customerDoc = await upsertCustomerForRestaurant({
-        restaurantId,
-        mobile: cleanCustomerMobile,
-        name: customer?.name || '',
-        sessionId: session._id,
-        spend: 0
-      });
-      if (customerDoc && !session.customerId) {
-        session.customerId = customerDoc._id;
-        await session.save();
+    const lines = await priceItems(restaurantId, items, { staff: true });
+    const subtotal = lines.reduce((sum, i) => sum + i.price * i.quantity, 0);
+    const discount = Number(req.body.discount) || 0;
+    if (discount < 0 || discount > subtotal) return res.status(400).json({ success: false, message: `Discount must be between ₹0 and ₹${subtotal}.` });
+    if (discount > 0) {
+      const member = await loadMember(req);
+      if (!member.fullAccess && !member.permissions.includes('billing_settle')) {
+        return res.status(403).json({ success: false, code: 'NO_PERMISSION', message: 'Your staff role cannot give a discount.' });
       }
     }
 
-    const orderItems = items.map((item, idx) => ({
-      menuItemId: mongoose.isValidObjectId(item.menuItemId || item.id) ? (item.menuItemId || item.id) : null,
-      name: item.name || `Item ${idx + 1}`,
-      variantName: item.variantName || item.portion || null,
-      price: Number(item.price) || 0,
-      quantity: Math.max(1, Number(item.quantity) || 1),
-      cancelledQty: 0,
-      status: 'pending'
-    }));
+    let order = null;
+    let session = null;
+    for (let attempt = 0; attempt < 2 && !order; attempt += 1) {
+      session = await openSession(restaurantId, table._id, digits ? { customerMobile: digits, customerName: name || null, mobileVerified: true } : { customerName: name || null });
+      if (digits && !session.customerMobile) {
+        session = await Session.findOneAndUpdate(
+          { _id: session._id, customerMobile: null }, { $set: { customerMobile: digits, mobileVerified: true, ...(name ? { customerName: name } : {}) } }, { returnDocument: 'after' }
+        ) || (await Session.findById(session._id));
+      }
+      const mobile = cleanMobile(session.customerMobile);
+      const record = await touchCustomer({ restaurantId, mobile, name: mobile === digits ? name : '', sessionId: session._id });
+      if (record && !session.customerId) await Session.updateOne({ _id: session._id }, { $set: { customerId: record._id } });
+      order = await addOrder({
+        session, items: lines, source: 'manual', discount,
+        customer: { mobile, customerId: record?._id || null, name: name || session.customerName || null },
+      });
+    }
+    if (!order) return res.status(409).json({ success: false, message: 'This table was just closed. Please try again.' });
 
-    const rawSubtotal = orderItems.reduce((sum, i) => sum + i.price * i.quantity, 0);
-    const numDiscount = Math.min(Number(discount) || 0, rawSubtotal);
-    const total = Math.max(0, rawSubtotal - numDiscount);
-    const orderNumber = await getNextOrderNumber(restaurantId);
-
-    const order = new Order({
-      restaurantId,
-      sessionId: session._id,
-      tableId: table._id,
-      orderNumber,
-      source: 'manual',
-      customer: {
-        mobile: cleanCustomerMobile || session.customerMobile || null,
-        customerId: customerDoc?._id || session.customerId || null,
-        name: customer?.name || session.customerName || null
-      },
-      items: orderItems,
-      subtotal: rawSubtotal,
-      discount: numDiscount,
-      total,
-      status: 'pending',
-      cancellations: []
-    });
-
-    await order.save();
-
-    session.orderIds.push(order._id);
-    await session.save();
-    await recalcSessionDoc(session._id);
-
-    const updatedSession = await Session.findById(session._id);
-    const allSessionOrders = await Order.find({ sessionId: session._id }).sort({ createdAt: 1 });
-
-    emitToRestaurant(restaurantId, 'order:created', {
-      order,
-      session: updatedSession,
-      orders: allSessionOrders,
-      table
-    });
-
-    emitToTable(table._id, 'session:updated', {
-      session: updatedSession,
-      orders: allSessionOrders,
-      order
-    });
+    const state = await refresh(session._id);
+    broadcast('order:created', { ...state, order, table });
 
     sendNotification({
       recipientType: 'restaurant',
-      restaurantId: restaurantId,
+      restaurantId,
       category: 'order',
-      title: `Manual Order at ${table.tableNo || table.tableId || 'Table'}`,
+      title: `Manual Order at ${tableLabel(table)}`,
       message: `${order.items.length} item(s) ordered • Total ₹${order.total || 0}`,
       actionUrl: '/orders',
       metadata: { orderId: order._id, tableId: table._id, total: order.total },
@@ -1423,10 +739,11 @@ exports.createAdminManualOrder = async (req, res) => {
 
     return res.status(201).json({ success: true, data: order });
   } catch (error) {
-    console.error('Error creating manual order:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendError(res, error, 'Error creating manual order');
   }
 };
+
+const ITEM_STATUSES = ['pending', 'processing', 'served'];
 
 // @route   PUT /api/orders/:id/status
 // @desc    Update whole order status (e.g. pending -> processing -> served)
@@ -1434,38 +751,14 @@ exports.createAdminManualOrder = async (req, res) => {
 exports.updateOrderStatus = async (req, res) => {
   try {
     const { status } = req.body;
-    const allowed = ['pending', 'processing', 'served'];
-    if (!allowed.includes(status)) {
-      return res.status(400).json({ success: false, message: 'Invalid status' });
-    }
-
-    const order = await Order.findOne({ _id: req.params.id, restaurantId: req.user.restaurantId });
-    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-
-    order.items = order.items.map((item) => (isItemCancelled(item) ? item : { ...item.toObject(), status }));
-    recalcOrderDoc(order);
-    await order.save();
-    await recalcSessionDoc(order.sessionId);
-
-    const updatedSession = await Session.findById(order.sessionId);
-    const allSessionOrders = await Order.find({ sessionId: order.sessionId }).sort({ createdAt: 1 });
-
-    emitToRestaurant(order.restaurantId, 'order:updated', {
-      order,
-      session: updatedSession,
-      orders: allSessionOrders
+    if (!ITEM_STATUSES.includes(status)) return res.status(400).json({ success: false, message: 'Invalid status' });
+    const order = await editOrder({
+      restaurantId: req.user.restaurantId, orderId: req.params.id,
+      change: (doc) => doc.items.forEach((item) => { if (!isCancelled(item)) item.status = status; }),
     });
-
-    emitToTable(order.tableId, 'session:updated', {
-      session: updatedSession,
-      orders: allSessionOrders,
-      order
-    });
-
     return res.status(200).json({ success: true, data: order });
   } catch (error) {
-    console.error('Error updating order status:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendError(res, error, 'Error updating order status');
   }
 };
 
@@ -1475,45 +768,18 @@ exports.updateOrderStatus = async (req, res) => {
 exports.updateItemStatus = async (req, res) => {
   try {
     const { status } = req.body;
-    const allowed = ['pending', 'processing', 'served'];
-    if (!allowed.includes(status)) {
-      return res.status(400).json({ success: false, message: 'Invalid status' });
-    }
-
-    const order = await Order.findOne({ _id: req.params.id, restaurantId: req.user.restaurantId });
-    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-
-    const item = order.items.id(req.params.itemId);
-    if (!item) return res.status(404).json({ success: false, message: 'Item not found in order' });
-
-    if (!isItemCancelled(item)) {
-      item.status = status;
-      recalcOrderDoc(order);
-      await order.save();
-      await recalcSessionDoc(order.sessionId);
-
-      const updatedSession = await Session.findById(order.sessionId);
-      const allSessionOrders = await Order.find({ sessionId: order.sessionId }).sort({ createdAt: 1 });
-
-      emitToRestaurant(order.restaurantId, 'order:updated', {
-        order,
-        itemId: req.params.itemId,
-        status,
-        session: updatedSession,
-        orders: allSessionOrders
-      });
-
-      emitToTable(order.tableId, 'session:updated', {
-        session: updatedSession,
-        orders: allSessionOrders,
-        order
-      });
-    }
-
+    if (!ITEM_STATUSES.includes(status)) return res.status(400).json({ success: false, message: 'Invalid status' });
+    const order = await editOrder({
+      restaurantId: req.user.restaurantId, orderId: req.params.id,
+      change: (doc) => {
+        const item = doc.items.id(req.params.itemId);
+        if (!item) throw Object.assign(new Error('Item not found in order'), { status: 404 });
+        if (!isCancelled(item)) item.status = status;
+      },
+    });
     return res.status(200).json({ success: true, data: order });
   } catch (error) {
-    console.error('Error updating item status:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendError(res, error, 'Error updating item status');
   }
 };
 
@@ -1522,491 +788,137 @@ exports.updateItemStatus = async (req, res) => {
 // @access  Protected
 exports.cancelOrderItems = async (req, res) => {
   try {
-    const { selections, reason = 'other', comment = '' } = req.body;
-
-    const cleanReason = String(reason || '').trim();
-    const cleanComment = String(comment || '').trim();
-    if (!cleanReason) {
-      return res.status(400).json({ success: false, message: 'Cancellation reason is required.' });
-    }
-    if (cleanReason.length > 200) {
-      return res.status(400).json({ success: false, message: 'Cancellation reason cannot exceed 200 characters.' });
-    }
-    if (cleanComment.length > 500) {
-      return res.status(400).json({ success: false, message: 'Cancellation comment cannot exceed 500 characters.' });
-    }
-    if (cleanReason === 'other' && cleanComment.length < 3) {
+    const { selections } = req.body;
+    const reason = String(req.body.reason || 'other').trim();
+    const comment = String(req.body.comment || '').trim();
+    if (reason.length > 200) return res.status(400).json({ success: false, message: 'Cancellation reason cannot exceed 200 characters.' });
+    if (comment.length > 500) return res.status(400).json({ success: false, message: 'Cancellation comment cannot exceed 500 characters.' });
+    if (reason === 'other' && comment.length < 3) {
       return res.status(400).json({ success: false, message: 'Please enter a comment (at least 3 characters) when Other is selected.' });
     }
+    const by = await cashierName(req);
 
-    const order = await Order.findOne({ _id: req.params.id, restaurantId: req.user.restaurantId });
-    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-
-    const cancelledRecords = [];
-
-    // If selections provided: [{ itemId, quantity }]
-    // Else cancel all cancellable items
-    const targets = Array.isArray(selections) && selections.length > 0
-      ? selections
-      : order.items.filter(isItemCancellable).map((i) => ({ itemId: i._id.toString(), quantity: getActiveQty(i) }));
-
-    order.items = order.items.map((item) => {
-      const match = targets.find((t) => String(t.itemId) === String(item._id));
-      if (!match || !isItemCancellable(item)) return item;
-
-      const qtyToCancel = Math.min(Math.max(0, Number(match.quantity) || 0), getActiveQty(item));
-      if (qtyToCancel <= 0) return item;
-
-      const newCancelledQty = (item.cancelledQty || 0) + qtyToCancel;
-      cancelledRecords.push({
-        itemId: item._id,
-        name: item.name,
-        quantity: qtyToCancel,
-        price: item.price
-      });
-
-      item.cancelledQty = newCancelledQty;
-      if (newCancelledQty >= item.quantity) {
-        item.status = 'cancelled';
-      }
-      return item;
+    const order = await editOrder({
+      restaurantId: req.user.restaurantId, orderId: req.params.id,
+      change: (doc) => {
+        // Without a selection, everything that is not delivered yet is cancelled.
+        const targets = Array.isArray(selections) && selections.length > 0
+          ? selections
+          : doc.items.filter(isCancellable).map((i) => ({ itemId: i._id, quantity: activeQty(i) }));
+        const items = [];
+        doc.items.forEach((item) => {
+          const target = targets.find((t) => String(t.itemId) === String(item._id));
+          if (!target || !isCancellable(item)) return;
+          const quantity = Math.min(Math.max(0, Math.floor(Number(target.quantity) || 0)), activeQty(item));
+          if (!quantity) return;
+          item.cancelledQty = (item.cancelledQty || 0) + quantity;
+          if (item.cancelledQty >= item.quantity) item.status = 'cancelled';
+          items.push({ itemId: item._id, name: item.name, variantName: item.variantName, quantity, price: item.price });
+        });
+        if (!items.length) throw Object.assign(new Error('These items are already delivered or cancelled.'), { status: 400 });
+        const at = new Date();
+        doc.cancellations.push({ itemId: items[0].itemId, items, quantity: items.reduce((sum, i) => sum + i.quantity, 0), reason, comment, at, by });
+        Object.assign(doc, { cancelReason: reason, cancelComment: comment, cancelledAt: at });
+      },
     });
-
-    if (cancelledRecords.length > 0) {
-      order.cancellations.push({
-        itemId: cancelledRecords[0].itemId,
-        quantity: cancelledRecords.reduce((sum, c) => sum + c.quantity, 0),
-        reason: cleanReason,
-        comment: cleanComment,
-        at: new Date()
-      });
-      order.cancelReason = cleanReason;
-      order.cancelComment = cleanComment;
-      order.cancelledAt = new Date();
-      recalcOrderDoc(order);
-      await order.save();
-      await recalcSessionDoc(order.sessionId);
-
-      const updatedSession = await Session.findById(order.sessionId);
-      const allSessionOrders = await Order.find({ sessionId: order.sessionId }).sort({ createdAt: 1 });
-
-      emitToRestaurant(order.restaurantId, 'order:updated', {
-        order,
-        session: updatedSession,
-        orders: allSessionOrders
-      });
-
-      emitToTable(order.tableId, 'session:updated', {
-        session: updatedSession,
-        orders: allSessionOrders,
-        order
-      });
-    }
-
     return res.status(200).json({ success: true, data: order });
   } catch (error) {
-    console.error('Error cancelling order items:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendError(res, error, 'Error cancelling order items');
   }
 };
+
+const findOwnSession = (req) => Session.findOne({ _id: req.params.sessionId, restaurantId: req.user.restaurantId });
 
 // @route   POST /api/orders/sessions/:sessionId/serve-all
 // @desc    Mark all remaining items in session as served
 // @access  Protected
 exports.serveAllInSession = async (req, res) => {
   try {
-    const session = await Session.findOne({ _id: req.params.sessionId, restaurantId: req.user.restaurantId });
+    const session = await findOwnSession(req);
     if (!session) return res.status(404).json({ success: false, message: 'Session not found' });
-
-    const orders = await Order.find({ sessionId: session._id });
-    for (const order of orders) {
-      order.items = order.items.map((item) => (isItemCancelled(item) ? item : { ...item.toObject(), status: 'served' }));
-      recalcOrderDoc(order);
-      await order.save();
+    const orders = await Order.find({ sessionId: session._id, status: { $in: ['pending', 'processing'] } }).select('_id').lean();
+    for (const { _id } of orders) {
+      await editOrder({
+        restaurantId: req.user.restaurantId, orderId: _id,
+        change: (doc) => doc.items.forEach((item) => { if (!isCancelled(item)) item.status = 'served'; }),
+      });
     }
-
-    await recalcSessionDoc(session._id);
-    const updatedSession = await Session.findById(session._id);
-    const allSessionOrders = await Order.find({ sessionId: session._id }).sort({ createdAt: 1 });
-
-    emitToRestaurant(session.restaurantId, 'session:updated', {
-      session: updatedSession,
-      orders: allSessionOrders
-    });
-
-    emitToTable(session.tableId, 'session:updated', {
-      session: updatedSession,
-      orders: allSessionOrders
-    });
-
     return res.status(200).json({ success: true, message: 'All items marked as served' });
   } catch (error) {
-    console.error('Error serving all items in session:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendError(res, error, 'Error serving all items in session');
   }
 };
 
-function isTransactionSupported() {
-  const topology = mongoose.connection.client?.topology?.description;
-  if (!topology) return false;
-  return Boolean(topology.setName) || topology.type === 'ReplicaSetWithPrimary' || topology.type === 'Sharded';
+/** Tells every screen that a table is free, and where the guest's phone should go next. */
+async function announceClosed(session) {
+  const doc = await Restaurant.findById(session.restaurantId).select('googleReviewLink portalSettings').lean();
+  const config = doc?.portalSettings?.operations?.sessionEndRedirect || {};
+  const redirectTarget = config.target || 'website';
+  const redirectUrl = redirectTarget === 'google_review' ? doc?.googleReviewLink || config.googleReviewUrl || '' : '';
+  const data = { session, tableId: session.tableId, redirectTarget, redirectUrl };
+  emitToRestaurant(session.restaurantId, 'session:completed', data);
+  emitToTable(session.tableId, 'session:completed', data);
 }
+exports.announceClosed = announceClosed;
 
 // @route   POST /api/orders/sessions/:sessionId/pay
-// @desc    Mark session as paid & complete the session (frees the table)
-//          Guarantees Atomicity, Consistency, Isolation, Durability (ACID)
-// @access  Protected
+// @desc    Take the payment, issue the bill and free the table
+// @access  Protected (billing_settle)
 exports.markSessionPaid = async (req, res) => {
-  const canUseTx = isTransactionSupported();
-  let dbSession = null;
-  if (canUseTx) {
-    try {
-      dbSession = await mongoose.startSession();
-      dbSession.startTransaction();
-    } catch (err) {
-      console.warn('Could not initialize MongoDB transaction:', err.message);
-      dbSession = null;
-    }
-  }
-
   try {
-    const sessionQuery = Session.findOne({
-      _id: req.params.sessionId,
-      restaurantId: req.user.restaurantId
+    const session = await settle({
+      restaurantId: req.user.restaurantId, sessionId: req.params.sessionId, body: req.body || {}, by: await cashierName(req),
     });
-    if (dbSession) sessionQuery.session(dbSession);
-    const session = await sessionQuery;
-
-    if (!session) {
-      if (dbSession) await dbSession.abortTransaction();
-      return res.status(404).json({ success: false, message: 'Session not found' });
-    }
-    if (session.status === 'completed') {
-      if (dbSession) await dbSession.abortTransaction();
-      return res.status(400).json({ success: false, message: 'Session is already completed' });
-    }
-
-    const ordersQuery = Order.find({ sessionId: session._id });
-    if (dbSession) ordersQuery.session(dbSession);
-    const orders = await ordersQuery;
-
-    // Check unresolved items
-    const unresolved = [];
-    orders.forEach((o) => {
-      o.items.forEach((item) => {
-        if (!isItemCancelled(item) && (item.status === 'pending' || item.status === 'processing')) {
-          unresolved.push({ order: o.orderNumber, item: item.name });
-        }
-      });
-    });
-
-    const isForce = req.body.force === true || req.body.force === 'true';
-    if (unresolved.length > 0 && !isForce) {
-      if (dbSession) await dbSession.abortTransaction();
-      return res.status(400).json({
-        success: false,
-        reason: 'unresolved',
-        message: 'Some items have not been verified as delivered to the table yet. Please confirm delivery status or cancel items before payment.',
-        unresolved
-      });
-    }
-
-    // Atomically ensure all remaining active order items are marked as served
-    for (const order of orders) {
-      let orderModified = false;
-      order.items.forEach((item) => {
-        if (!isItemCancelled(item) && item.status !== 'served') {
-          item.status = 'served';
-          orderModified = true;
-        }
-      });
-      if (orderModified || (order.status !== 'served' && order.status !== 'cancelled')) {
-        recalcOrderDoc(order);
-        if (dbSession) {
-          await order.save({ session: dbSession });
-        } else {
-          await order.save();
-        }
-      }
-    }
-
-    // Recalculate bill amounts dynamically based on restaurant's GST settings
-    const restaurant = await Restaurant.findById(session.restaurantId);
-    const isGstEnabled = Boolean(restaurant?.gstSettings?.enabled);
-    const gstPercentage = Number(restaurant?.gstSettings?.percentage ?? 5);
-    const chargeType = restaurant?.gstSettings?.chargeType || 'exclusive';
-
-    const liveOrders = orders.filter((o) => o.status !== 'cancelled');
-    const subtotal = liveOrders.reduce((sum, o) => sum + (o.subtotal || 0), 0);
-    const ordersDiscount = liveOrders.reduce((sum, o) => sum + (o.discount || 0), 0);
-    const hasManualDiscount = req.body.discount !== undefined && req.body.discount !== null && req.body.discount !== '';
-    const manualDiscount = Number(req.body.discount);
-    if (hasManualDiscount && (isNaN(manualDiscount) || manualDiscount < 0 || manualDiscount > subtotal)) {
-      if (dbSession) await dbSession.abortTransaction();
-      return res.status(400).json({ success: false, message: `Discount must be between ₹0 and ₹${subtotal}.` });
-    }
-    const appliedDiscount = hasManualDiscount
-      ? manualDiscount
-      : (ordersDiscount > 0 ? ordersDiscount : (session.discount || 0));
-
-    let gst = 0;
-    let total = 0;
-    if (isGstEnabled && gstPercentage > 0) {
-      if (chargeType === 'inclusive') {
-        gst = Math.round(Math.max(0, subtotal - appliedDiscount) * (gstPercentage / (100 + gstPercentage)));
-        total = Math.max(0, subtotal - appliedDiscount);
-      } else {
-        gst = Math.round(Math.max(0, subtotal - appliedDiscount) * (gstPercentage / 100));
-        total = Math.max(0, subtotal - appliedDiscount + gst);
-      }
-    } else {
-      gst = 0;
-      total = Math.max(0, subtotal - appliedDiscount);
-    }
-
-    const now = new Date();
-    session.subtotal = subtotal;
-    session.discount = appliedDiscount;
-    session.gst = gst;
-    session.total = total;
-    session.status = 'completed';
-    session.paymentStatus = total > 0 ? 'successful' : 'not_required';
-    const allowedMethods = ['cash', 'upi', 'card', 'online', 'other'];
-    const pMethod = String(req.body.paymentMethod || 'cash').toLowerCase();
-    const cleanRef = req.body.paymentRef ? String(req.body.paymentRef).trim() : '';
-    const cleanNote = req.body.paymentNote ? String(req.body.paymentNote).trim() : '';
-    if (cleanRef.length > 100) {
-      if (dbSession) await dbSession.abortTransaction();
-      return res.status(400).json({ success: false, message: 'Payment reference cannot exceed 100 characters.' });
-    }
-    if (cleanNote.length > 500) {
-      if (dbSession) await dbSession.abortTransaction();
-      return res.status(400).json({ success: false, message: 'Payment note cannot exceed 500 characters.' });
-    }
-
-    const cleanCustomerName = req.body.customerName ? String(req.body.customerName).trim() : '';
-    const cleanCustomerMobile = req.body.customerMobile ? String(req.body.customerMobile).replace(/\D/g, '') : '';
-    if (cleanCustomerName.length > 100) {
-      if (dbSession) await dbSession.abortTransaction();
-      return res.status(400).json({ success: false, message: 'Customer name cannot exceed 100 characters.' });
-    }
-    if (req.body.customerMobile && (cleanCustomerMobile.length !== 10 || !/^[6-9]\d{9}$/.test(cleanCustomerMobile))) {
-      if (dbSession) await dbSession.abortTransaction();
-      return res.status(400).json({ success: false, message: 'Customer mobile must be a valid 10-digit mobile number.' });
-    }
-
-    session.paymentMethod = allowedMethods.includes(pMethod) ? pMethod : 'cash';
-    if (cleanRef) session.paymentRef = cleanRef;
-    if (cleanNote) session.paymentNote = cleanNote;
-    if (cleanCustomerMobile) session.customerMobile = cleanCustomerMobile;
-    if (cleanCustomerName) session.customerName = cleanCustomerName;
-    session.paidAt = now;
-    session.closedAt = now;
-    session.orderIds = orders.map((o) => o._id);
-
-    if (dbSession) {
-      await session.save({ session: dbSession });
-    } else {
-      await session.save();
-    }
-
-    // Atomically update customer activity and spend in Customer collection
-    if (session.customerMobile) {
-      const cleanMobile = String(session.customerMobile).replace(/\D/g, '').slice(-10);
-      const custQuery = Customer.findOneAndUpdate(
-        { restaurantId: session.restaurantId, mobile: cleanMobile },
-        {
-          $inc: { totalSpend: Math.max(0, session.total || 0) },
-          $set: { lastVisitAt: now }
-        }
-      );
-      if (dbSession) custQuery.session(dbSession);
-      await custQuery;
-    }
-
-    // Commit transaction guaranteeing Atomicity, Consistency, Isolation, Durability
-    if (dbSession) {
-      await dbSession.commitTransaction();
-    }
-
-    // Broadcast session:completed to both restaurant admin and customer table
-    let redirectTarget = 'website';
-    let redirectUrl = '';
-    try {
-      const restDoc = await Restaurant.findById(session.restaurantId).select('googleReviewLink portalSettings');
-      const redirectConfig = restDoc?.portalSettings?.operations?.sessionEndRedirect || {};
-      redirectTarget = redirectConfig.target || 'website';
-      if (redirectTarget === 'google_review') {
-        redirectUrl = restDoc?.googleReviewLink || redirectConfig.googleReviewUrl || '';
-      }
-    } catch (e) {
-      // ignore
-    }
-
-    emitToRestaurant(session.restaurantId, 'session:completed', {
-      session,
-      tableId: session.tableId,
-      redirectTarget,
-      redirectUrl
-    });
-
-    emitToTable(session.tableId, 'session:completed', {
-      session,
-      tableId: session.tableId,
-      redirectTarget,
-      redirectUrl
-    });
-
-    return res.status(200).json({
-      success: true,
-      message: 'Payment recorded and session completed successfully. Table is now free!',
-      data: session
-    });
+    await announceClosed(session);
+    return res.status(200).json({ success: true, message: 'Payment recorded and session completed successfully. Table is now free!', data: session });
   } catch (error) {
-    if (dbSession) {
-      try {
-        await dbSession.abortTransaction();
-      } catch (abortErr) {
-        console.error('Error aborting transaction:', abortErr);
-      }
-    }
-    console.error('Error marking session as paid:', error);
-    return res.status(500).json({ success: false, message: error.message });
-  } finally {
-    if (dbSession) {
-      await dbSession.endSession();
-    }
+    return sendError(res, error, 'Error marking session as paid');
   }
 };
 
 // @route   POST /api/orders/sessions/:sessionId/end
-// @desc    Directly end an active session (e.g. cancelled orders, empty table, or finished table)
+// @desc    Close a table without payment (empty table, everything cancelled, or an unpaid bill with a reason)
 // @access  Protected
 exports.endSessionDirectly = async (req, res) => {
   try {
-    const session = await Session.findOne({ _id: req.params.sessionId, restaurantId: req.user.restaurantId });
-    if (!session) return res.status(404).json({ success: false, message: 'Session not found' });
-    if (session.status === 'completed') {
-      return res.status(400).json({ success: false, message: 'Session is already completed' });
-    }
-
-    const orders = await Order.find({ sessionId: session._id });
-    for (const order of orders) {
-      if (order.status !== 'cancelled' && order.status !== 'served') {
-        let modified = false;
-        order.items.forEach((item) => {
-          if (!isItemCancelled(item) && item.status !== 'served') {
-            item.status = 'cancelled';
-            item.cancelledQty = item.quantity;
-            modified = true;
-          }
-        });
-        if (modified) {
-          order.cancelReason = order.cancelReason || 'session_ended';
-          order.cancelledAt = new Date();
-          recalcOrderDoc(order);
-          await order.save();
-        }
-      }
-    }
-
-    await recalcSessionDoc(session._id);
-    const updatedSession = await Session.findById(session._id);
-    const now = new Date();
-    updatedSession.status = 'completed';
-    updatedSession.paymentStatus = (updatedSession.total > 0) ? 'successful' : 'not_required';
-    updatedSession.closedAt = now;
-    if (!updatedSession.paidAt && updatedSession.total > 0) {
-      updatedSession.paidAt = now;
-    }
-    await updatedSession.save();
-
-    let redirectTarget = 'website';
-    let redirectUrl = '';
-    try {
-      const restDoc = await Restaurant.findById(updatedSession.restaurantId).select('googleReviewLink portalSettings');
-      const redirectConfig = restDoc?.portalSettings?.operations?.sessionEndRedirect || {};
-      redirectTarget = redirectConfig.target || 'website';
-      if (redirectTarget === 'google_review') {
-        redirectUrl = restDoc?.googleReviewLink || redirectConfig.googleReviewUrl || '';
-      }
-    } catch (e) {
-      // ignore
-    }
-
-    emitToRestaurant(updatedSession.restaurantId, 'session:completed', {
-      session: updatedSession,
-      tableId: updatedSession.tableId,
-      redirectTarget,
-      redirectUrl
+    const member = await loadMember(req);
+    const session = await endWithoutPayment({
+      restaurantId: req.user.restaurantId, sessionId: req.params.sessionId, reason: req.body?.reason,
+      by: await cashierName(req), isManager: member.isManager,
     });
-
-    emitToTable(updatedSession.tableId, 'session:completed', {
-      session: updatedSession,
-      tableId: updatedSession.tableId,
-      redirectTarget,
-      redirectUrl
-    });
-
-    return res.status(200).json({
-      success: true,
-      message: 'Session ended and table freed successfully',
-      data: updatedSession
-    });
+    await announceClosed(session);
+    return res.status(200).json({ success: true, message: 'Session ended and table freed successfully', data: session });
   } catch (error) {
-    console.error('Error ending session directly:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendError(res, error, 'Error ending session directly');
   }
 };
 
-// @route   POST /api/orders/public/request-waiter
-// @desc    Customer calls/requests waiter assistance for a specific table
-// @access  Public
-exports.requestWaiter = async (req, res) => {
+// @route   POST /api/orders/sessions/:sessionId/refund
+// @desc    Give money back on a paid bill, with its own credit note number
+// @access  Protected (owner or manager)
+exports.refundSession = async (req, res) => {
   try {
-    const { subdomain, tableId, serviceType = 'General Help', note = '' } = req.body;
-    if (!subdomain || !tableId) {
-      return res.status(400).json({ success: false, message: 'Subdomain and Table ID are required.' });
+    if (!(await loadMember(req)).isManager) {
+      return res.status(403).json({ success: false, code: 'NO_PERMISSION', message: 'Only the owner or a manager can refund a bill.' });
     }
-
-    const resolved = await resolveRestaurantAndTable(subdomain, tableId);
-    if (resolved.error) {
-      return res.status(404).json({ success: false, message: resolved.error });
-    }
-
-    const { restaurant, table } = resolved;
-    if (!(await getAccess(restaurant)).has('waiter_request')) {
-      return res.status(403).json({ success: false, code: 'WAITER_OFF', message: 'Calling a waiter from here is not available. Please ask the staff.' });
-    }
-    const tableName = table.tableNo || table.tableId || (table.number ? `Table ${table.number}` : 'Table');
-
-    // Emit live notification to restaurant staff/dashboard
-    emitToRestaurant(restaurant._id, 'waiter:requested', {
-      tableId: table._id,
-      tableNo: tableName,
-      tableName,
-      serviceType,
-      note,
-      requestedAt: new Date(),
-    });
-
-    sendNotification({
-      recipientType: 'restaurant',
-      restaurantId: restaurant._id,
-      category: 'waiter_call',
-      title: `Service Call from ${tableName}`,
-      message: `${serviceType || 'Waiter requested'}${note ? `: "${note}"` : ''}`,
-      actionUrl: '/tables',
-      metadata: { tableId: table._id, serviceType },
-    }).catch((err) => console.error('Waiter notification error:', err?.message));
-
-    return res.status(200).json({
-      success: true,
-      message: `Staff has been notified for ${tableName}. A waiter will assist you shortly!`,
-    });
+    const session = await refund({ restaurantId: req.user.restaurantId, sessionId: req.params.sessionId, body: req.body || {}, by: await cashierName(req) });
+    emitToRestaurant(session.restaurantId, 'session:updated', { session });
+    return res.status(200).json({ success: true, message: 'Refund recorded', data: session });
   } catch (error) {
-    console.error('Error requesting waiter assistance:', error);
-    return res.status(500).json({ success: false, message: 'Failed to notify waiter. Please try again.' });
+    return sendError(res, error, 'Error refunding session');
+  }
+};
+
+// @route   PUT /api/orders/sessions/:sessionId/payment-method
+// @desc    Fix a payment entered under the wrong method
+// @access  Protected (billing_settle)
+exports.correctSessionPayment = async (req, res) => {
+  try {
+    const session = await correctPayment({ restaurantId: req.user.restaurantId, sessionId: req.params.sessionId, body: req.body || {}, by: await cashierName(req) });
+    emitToRestaurant(session.restaurantId, 'session:updated', { session });
+    return res.status(200).json({ success: true, message: 'Payment method updated', data: session });
+  } catch (error) {
+    return sendError(res, error, 'Error correcting payment');
   }
 };
 
@@ -2015,9 +927,13 @@ exports.requestWaiter = async (req, res) => {
 // @access  Protected (Restaurant Staff / Admin)
 exports.acknowledgeWaiter = async (req, res) => {
   try {
-    const { tableId, staffName, message = 'A waiter is on the way to assist you!' } = req.body;
+    const { tableId, staffName } = req.body;
     if (!tableId) {
       return res.status(400).json({ success: false, message: 'Table ID is required' });
+    }
+
+    if (!mongoose.isValidObjectId(tableId) || !(await Table.exists({ _id: tableId, restaurantId: req.user.restaurantId }))) {
+      return res.status(404).json({ success: false, message: 'Table not found' });
     }
 
     const responder = staffName || req.user?.name || 'A team member';
@@ -2045,38 +961,18 @@ exports.acknowledgeWaiter = async (req, res) => {
 // @access  Protected
 exports.requestBillSession = async (req, res) => {
   try {
-    const session = await Session.findOne({
-      _id: req.params.sessionId,
-      restaurantId: req.user.restaurantId
-    });
-    if (!session) return res.status(404).json({ success: false, message: 'Session not found' });
-    if (session.status === 'completed') {
-      return res.status(400).json({ success: false, message: 'Session is already completed' });
+    const session = await Session.findOneAndUpdate(
+      { _id: req.params.sessionId, restaurantId: req.user.restaurantId, status: 'active' },
+      { $set: { billRequested: true, billedAt: new Date() } },
+      { returnDocument: 'after' }
+    );
+    if (!session) {
+      const exists = await findOwnSession(req);
+      return res.status(exists ? 400 : 404).json({ success: false, message: exists ? 'Session is already completed' : 'Session not found' });
     }
-
-    session.billRequested = true;
-    session.billedAt = new Date();
-    await session.save();
-
-    const allSessionOrders = await Order.find({ sessionId: session._id }).sort({ createdAt: 1 });
-
-    emitToRestaurant(session.restaurantId, 'session:updated', {
-      session,
-      orders: allSessionOrders
-    });
-
-    emitToTable(session.tableId, 'session:updated', {
-      session,
-      orders: allSessionOrders
-    });
-
-    return res.status(200).json({
-      success: true,
-      message: 'Bill requested successfully',
-      data: session
-    });
+    broadcast('session:updated', { session, orders: await Order.find({ sessionId: session._id }).sort({ createdAt: 1 }) });
+    return res.status(200).json({ success: true, message: 'Bill requested successfully', data: session });
   } catch (error) {
-    console.error('Error requesting bill for session:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendError(res, error, 'Error requesting bill for session');
   }
 };

@@ -1,3 +1,5 @@
+const Session = require('../models/Session');
+const escapeRegex = require('../utils/escapeRegex');
 const Table = require('../models/Table');
 const QrCode = require('../models/QrCode');
 const QRTemplate = require('../models/QRTemplate');
@@ -341,14 +343,21 @@ exports.createTable = async (req, res) => {
   }
 };
 
+/** Food was ordered here and the table is not settled yet. */
+const hasOpenBill = (tableId) => Session.exists({ tableId, status: 'active', 'orderIds.0': { $exists: true } });
+
 exports.updateTable = async (req, res) => {
   try {
     const refusal = await designerQrRefusal(req);
     if (refusal) return res.status(403).json(refusal);
     const { tableId: inputTableId, tableNo: inputTableNo, status, qrCodeId, templateId, capacity, section, shape } = req.body;
 
-    const table = await Table.findById(req.params.id);
+    const table = await Table.findOne({ _id: req.params.id, restaurantId: req.user.restaurantId });
     if (!table) return res.status(404).json({ success: false, message: 'Table not found' });
+
+    if (status === 'inactive' && table.status !== 'inactive' && (await hasOpenBill(table._id))) {
+      return res.status(409).json({ success: false, message: 'This table has an open bill. Settle it before switching the table off.' });
+    }
 
     const rawLabel = (inputTableNo || inputTableId || '').trim();
     const cleanNum = rawLabel.replace(/^table\s*/i, '').trim();
@@ -359,10 +368,10 @@ exports.updateTable = async (req, res) => {
         restaurantId: req.user.restaurantId,
         _id: { $ne: req.params.id },
         $or: [
-          { tableNo: new RegExp(`^${userLabel}$`, 'i') },
-          { tableId: new RegExp(`^${userLabel}$`, 'i') },
-          { tableNo: new RegExp(`^Table\\s*${userLabel}$`, 'i') },
-          { tableId: new RegExp(`^Table\\s*${userLabel}$`, 'i') }
+          { tableNo: new RegExp(`^${escapeRegex(userLabel)}$`, 'i') },
+          { tableId: new RegExp(`^${escapeRegex(userLabel)}$`, 'i') },
+          { tableNo: new RegExp(`^Table\\s*${escapeRegex(userLabel)}$`, 'i') },
+          { tableId: new RegExp(`^Table\\s*${escapeRegex(userLabel)}$`, 'i') }
         ]
       });
       if (exists) {
@@ -375,16 +384,15 @@ exports.updateTable = async (req, res) => {
     // Handle explicit QR reassignment
     if (qrCodeId !== undefined && String(qrCodeId) !== String(table.qrCodeId)) {
       if (table.qrCodeId) {
-        await QrCode.findByIdAndUpdate(table.qrCodeId, { tableId: null, status: 'available' });
+        await QrCode.findOneAndUpdate({ _id: table.qrCodeId, restaurantId: req.user.restaurantId }, { tableId: null, status: 'available' });
       }
       if (qrCodeId) {
-        const qrDoc = await QrCode.findByIdAndUpdate(qrCodeId, { tableId: table._id, status: 'assigned' }, { new: true });
-        if (qrDoc) {
-          await regenerateQRImage(qrDoc, restaurant, table._id);
-        }
+        const qrDoc = await QrCode.findOneAndUpdate({ _id: qrCodeId, restaurantId: req.user.restaurantId }, { tableId: table._id, status: 'assigned' }, { returnDocument: 'after' });
+        if (!qrDoc) return res.status(404).json({ success: false, message: 'QR Code not found' });
+        await regenerateQRImage(qrDoc, restaurant, table._id);
       }
     } else if (table.qrCodeId) {
-      const qrDoc = await QrCode.findById(table.qrCodeId);
+      const qrDoc = await QrCode.findOne({ _id: table.qrCodeId, restaurantId: req.user.restaurantId });
       if (qrDoc && (!qrDoc.scanUrl || !qrDoc.scanUrl.includes(`/menu/${table._id}`))) {
         await regenerateQRImage(qrDoc, restaurant, table._id);
       }
@@ -408,7 +416,7 @@ exports.updateTable = async (req, res) => {
 
       if (table.qrCodeId) {
         // Table already has a QR code assigned -> update its template & regenerate image
-        const qrDoc = await QrCode.findById(table.qrCodeId);
+        const qrDoc = await QrCode.findOne({ _id: table.qrCodeId, restaurantId: req.user.restaurantId });
         if (qrDoc) {
           qrDoc.templateId = targetTemplateId;
           qrDoc.type = targetTemplateId ? 'template' : 'standard';
@@ -437,7 +445,7 @@ exports.updateTable = async (req, res) => {
       }
     }
 
-    const updated = await Table.findByIdAndUpdate(req.params.id, payload, { new: true }).populate('qrCodeId');
+    const updated = await Table.findOneAndUpdate({ _id: req.params.id, restaurantId: req.user.restaurantId }, payload, { returnDocument: 'after', runValidators: true }).populate('qrCodeId');
     res.status(200).json({ success: true, data: updated });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -446,11 +454,15 @@ exports.updateTable = async (req, res) => {
 
 exports.deleteTable = async (req, res) => {
   try {
-    const table = await Table.findById(req.params.id);
+    const table = await Table.findOne({ _id: req.params.id, restaurantId: req.user.restaurantId });
     if (!table) return res.status(404).json({ success: false, message: 'Table not found' });
 
+    if (await hasOpenBill(table._id)) {
+      return res.status(409).json({ success: false, message: 'This table has an open bill. Settle it before deleting the table.' });
+    }
+
     if (table.qrCodeId) {
-      await QrCode.findByIdAndUpdate(table.qrCodeId, { tableId: null, status: 'available' });
+      await QrCode.findOneAndUpdate({ _id: table.qrCodeId, restaurantId: req.user.restaurantId }, { tableId: null, status: 'available' });
     }
 
     await table.deleteOne();
@@ -605,11 +617,11 @@ exports.regenerateAllQRCodes = async (req, res) => {
 
 exports.deleteQRCode = async (req, res) => {
   try {
-    const qrCode = await QrCode.findById(req.params.id);
+    const qrCode = await QrCode.findOne({ _id: req.params.id, restaurantId: req.user.restaurantId });
     if (!qrCode) return res.status(404).json({ success: false, message: 'QR Code not found' });
 
     if (qrCode.tableId) {
-      await Table.findByIdAndUpdate(qrCode.tableId, { qrCodeId: null });
+      await Table.findOneAndUpdate({ _id: qrCode.tableId, restaurantId: req.user.restaurantId }, { qrCodeId: null });
     }
 
     if (qrCode.imageUrl) {

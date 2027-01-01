@@ -34,6 +34,7 @@ const orderSchema = new mongoose.Schema({
   },
   items: [{
     menuItemId: { type: mongoose.Schema.Types.ObjectId, ref: 'MenuItem' },
+    isCombo: { type: Boolean, default: false },
     name: {
       type: String,
       trim: true,
@@ -116,10 +117,12 @@ const orderSchema = new mongoose.Schema({
   cancelledAt: { type: Date, default: null },
   cancellations: [{
     itemId: mongoose.Schema.Types.ObjectId,
+    items: [{ _id: false, itemId: mongoose.Schema.Types.ObjectId, name: String, variantName: String, quantity: Number, price: Number }],
+    by: { type: String, default: null },
     quantity: {
       type: Number,
       min: [1, 'Cancellation quantity must be at least 1'],
-      max: [1000, 'Cancellation quantity cannot exceed 1,000']
+      max: [100000, 'Cancellation quantity cannot exceed 100,000']
     },
     reason: {
       type: String,
@@ -134,5 +137,8 @@ const orderSchema = new mongoose.Schema({
     at: { type: Date, default: Date.now }
   }]
 }, { timestamps: true });
+
+orderSchema.index({ sessionId: 1, createdAt: 1 });
+orderSchema.index({ restaurantId: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Order', orderSchema);

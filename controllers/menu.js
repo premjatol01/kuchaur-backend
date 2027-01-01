@@ -448,7 +448,7 @@ exports.getPublicMenu = async (req, res) => {
     const Restaurant = require('../models/Restaurant');
 
     let restaurant = await Restaurant.findOne({
-      'website.subdomain': { $regex: new RegExp(`^${cleanSubdomain}$`, 'i') }
+      'website.subdomain': { $regex: new RegExp(`^${require('../utils/escapeRegex')(cleanSubdomain)}$`, 'i') }
     }).select('_id name status logo website socialLinks googleReviewLink portalSettings settings subscription');
 
     if (!restaurant && mongoose.isValidObjectId(cleanSubdomain)) {
@@ -489,25 +489,7 @@ exports.getPublicMenu = async (req, res) => {
     }).populate('itemIds', 'name price image foodType').sort({ createdAt: -1 });
 
     // 4. Fetch ACTIVE date-valid offers
-    const now = new Date();
-    const rawOffers = await Offer.find({
-      restaurantId: restaurant._id,
-      status: 'active'
-    }).sort({ createdAt: -1 });
-
-    const offers = rawOffers.filter((o) => {
-      if (o.validity?.endDate) {
-        const end = new Date(o.validity.endDate);
-        end.setHours(23, 59, 59, 999);
-        if (end < now) return false;
-      }
-      if (o.validity?.startDate) {
-        const start = new Date(o.validity.startDate);
-        start.setHours(0, 0, 0, 0);
-        if (start > now) return false;
-      }
-      return true;
-    });
+    const offers = await require('../services/offerEngine').runningOffers(restaurant);
 
     // 5. Show only the modules this restaurant's plan has switched on
     const { getAccess } = require('../services/access');

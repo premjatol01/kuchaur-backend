@@ -191,7 +191,9 @@ const restaurantSchema = new mongoose.Schema({
     enabled: { type: Boolean, default: false },
     percentage: { type: Number, default: 5, min: [0, 'GST percentage cannot be negative'], max: [100, 'GST percentage cannot exceed 100%'] },
     gstNumber: { type: String, trim: true, maxlength: [25, 'GST number cannot exceed 25 characters'], default: '' },
-    chargeType: { type: String, enum: ['exclusive', 'inclusive'], default: 'exclusive' }
+    chargeType: { type: String, enum: ['exclusive', 'inclusive'], default: 'exclusive' },
+    // 'regular' charges CGST and SGST. 'composition' may not charge tax and gives a bill of supply.
+    scheme: { type: String, enum: ['regular', 'composition'], default: 'regular' }
   },
 
   masterMenuSelection: {

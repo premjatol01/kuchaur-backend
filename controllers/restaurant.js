@@ -1,3 +1,4 @@
+const escapeRegex = require('../utils/escapeRegex');
 const Restaurant = require('../models/Restaurant');
 const Package = require('../models/Package');
 const User = require('../models/User');
@@ -985,7 +986,7 @@ exports.verifyTableSession = async (req, res) => {
 
     // 1. Verify Restaurant by subdomain (or ObjectId fallback)
     let restaurant = await Restaurant.findOne({
-      'website.subdomain': { $regex: new RegExp(`^${cleanSubdomain}$`, 'i') }
+      'website.subdomain': { $regex: new RegExp(`^${escapeRegex(cleanSubdomain)}$`, 'i') }
     }).select('-admin.password');
 
     if (!restaurant && mongoose.isValidObjectId(cleanSubdomain)) {
@@ -1036,7 +1037,7 @@ exports.verifyTableSession = async (req, res) => {
         $or: [
           ...(mongoose.isValidObjectId(cleanTableId) ? [{ _id: cleanTableId }] : []),
           { tableNo: cleanTableId },
-          { tableNo: { $regex: new RegExp(`^${cleanTableId}$`, 'i') } },
+          { tableNo: { $regex: new RegExp(`^${escapeRegex(cleanTableId)}$`, 'i') } },
           { tableId: cleanTableId }
         ]
       });
@@ -1059,42 +1060,14 @@ exports.verifyTableSession = async (req, res) => {
       });
     }
 
-    // 5. Find active session for this table
-    const Session = require('../models/Session');
+    // 5. Find active session for this table. A preview never shows a real table's bill.
+    const { findOpenSession } = require('../services/tableSession');
+    const { dinerMobile } = require('../utils/dinerToken');
+    const { publicSession, publicOrders } = require('../utils/publicView');
     const Order = require('../models/Order');
-    const Customer = require('../models/Customer');
 
-    const activeSession = await Session.findOne({
-      restaurantId: restaurant._id,
-      tableId: table._id,
-      status: 'active'
-    });
-
-    let sessionOrders = [];
-    if (activeSession) {
-      if (activeSession.customerMobile) {
-        const cleanMobile = String(activeSession.customerMobile).replace(/\D/g, '').slice(-10);
-        if (cleanMobile.length === 10) {
-          const customer = await Customer.findOne({ restaurantId: restaurant._id, mobile: cleanMobile });
-          if (customer) {
-            const sessionFavs = new Set((activeSession.favorites || []).map(String));
-            const customerFavs = new Set((customer.favorites || []).map(String));
-            const merged = Array.from(new Set([...sessionFavs, ...customerFavs]));
-            const currSession = activeSession.favorites || [];
-            if (merged.length !== currSession.length || !merged.every((id, idx) => currSession[idx] === id)) {
-              activeSession.favorites = merged;
-              await activeSession.save();
-            }
-            const currCust = customer.favorites || [];
-            if (merged.length !== currCust.length || !merged.every((id, idx) => currCust[idx] === id)) {
-              customer.favorites = merged;
-              await customer.save();
-            }
-          }
-        }
-      }
-      sessionOrders = await Order.find({ sessionId: activeSession._id }).sort({ createdAt: 1 });
-    }
+    const activeSession = isPreview ? null : await findOpenSession(restaurant._id, table._id);
+    const sessionOrders = activeSession ? await Order.find({ sessionId: activeSession._id }).sort({ createdAt: 1 }) : [];
 
     // Return verified data
     // Fetch restaurant map coordinates for geofencing if configured
@@ -1112,32 +1085,8 @@ exports.verifyTableSession = async (req, res) => {
       // Ignore location fetch error
     }
 
-    // Check if customer has an active session with orders on another table
-    let otherActiveTable = null;
-    if (req.query.customerMobile) {
-      const qMobile = String(req.query.customerMobile).replace(/\D/g, '').slice(-10);
-      if (qMobile.length === 10) {
-        try {
-          const otherSession = await Session.findOne({
-            restaurantId: restaurant._id,
-            tableId: { $ne: table._id },
-            customerMobile: qMobile,
-            status: 'active'
-          });
-          if (otherSession && Array.isArray(otherSession.orderIds) && otherSession.orderIds.length > 0) {
-            const oTable = await Table.findById(otherSession.tableId);
-            otherActiveTable = {
-              sessionId: otherSession._id,
-              tableId: otherSession.tableId,
-              tableName: oTable?.tableNo || oTable?.tableName || 'Previous Table',
-              orderCount: otherSession.orderIds.length
-            };
-          }
-        } catch (oErr) {
-          console.warn('Error checking other table session:', oErr?.message);
-        }
-      }
-    }
+    // Only the guest who verified a number may learn where else that number has an open bill
+    const otherActiveTable = isPreview ? null : await require('./orders').findOtherTable(restaurant._id, dinerMobile(req), table._id);
 
     return res.status(200).json({
       success: true,
@@ -1169,23 +1118,8 @@ exports.verifyTableSession = async (req, res) => {
           name: table.tableNo || table.tableId || (table.number ? `Table ${table.number}` : "Table"),
           status: table.status
         },
-        session: activeSession ? {
-          _id: activeSession._id,
-          sessionNumber: activeSession.sessionNumber,
-          status: activeSession.status,
-          paymentStatus: activeSession.paymentStatus,
-          subtotal: activeSession.subtotal,
-          discount: activeSession.discount,
-          gst: activeSession.gst ?? 0,
-          total: activeSession.total,
-          customerMobile: activeSession.customerMobile,
-          customerName: activeSession.customerName || null,
-          customerId: activeSession.customerId || null,
-          appliedOffer: activeSession.appliedOffer || (sessionOrders.find((o) => o.appliedOffer)?.appliedOffer) || null,
-          favorites: activeSession.favorites || [],
-          startedAt: activeSession.startedAt
-        } : null,
-        orders: sessionOrders,
+        session: publicSession(activeSession),
+        orders: publicOrders(sessionOrders),
         otherActiveTable
       }
     });

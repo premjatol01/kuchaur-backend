@@ -1,7 +1,7 @@
 /**
  * WhatsApp OTP Service (Meta Cloud API + Dev Mock Fallback)
  *
- * In Development (No API keys yet):
+ * In Development (NODE_ENV is not production, or OTP_DEV_MODE=true):
  * Logs the OTP directly to the terminal for instant testing without waiting for Meta approval.
  *
  * In Production (When keys are provided in .env):
@@ -22,16 +22,16 @@ async function sendWhatsAppOtp(mobile, otpCode) {
   const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
   const templateName = process.env.WHATSAPP_TEMPLATE_NAME || 'kuchaur_otp';
 
-  // Development mode flag:
-  // Enabled if OTP_DEV_MODE is 'true', WHATSAPP_ACCESS_TOKEN is 'mock' or missing, or NODE_ENV !== 'production'
-  const isDevMode =
-    process.env.OTP_DEV_MODE === 'true' ||
-    process.env.WHATSAPP_ACCESS_TOKEN === 'mock' ||
-    process.env.NODE_ENV !== 'production' ||
-    !phoneId ||
-    !accessToken ||
-    accessToken.trim() === '' ||
-    accessToken.startsWith('your_');
+  const hasKeys = Boolean(phoneId && accessToken && accessToken.trim() && accessToken !== 'mock' && !accessToken.startsWith('your_'));
+
+  // Test mode shows the code in the terminal and in the browser. It is on while developing, and on a
+  // live server only when OTP_DEV_MODE=true is set on purpose.
+  const isDevMode = process.env.OTP_DEV_MODE === 'true' || process.env.NODE_ENV !== 'production';
+
+  if (!isDevMode && !hasKeys) {
+    console.error('[WhatsApp Service] WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN is missing, so no OTP can be sent.');
+    return { success: false, mode: 'live', error: 'We could not send the code right now. Please ask the staff to take your order.' };
+  }
 
   // --------------------------------------------------------------------------
   // DEV MOCK MODE (For local development & testing)

@@ -1,6 +1,26 @@
 const { Server } = require("socket.io");
+const jwt = require("jsonwebtoken");
+const User = require("./models/User");
+const { JWT_SECRET } = require("./utils/generateToken");
+const { publicPayload } = require("./utils/publicView");
 
 let io = null;
+
+/** The signed-in user behind a socket, from the login token it sent or from its cookie. */
+async function socketUser(socket) {
+  const cookie = String(socket.handshake.headers.cookie || "").match(/(?:^|;\s*)jwt=([^;]+)/)?.[1];
+  for (const token of [socket.handshake.auth?.token, cookie && decodeURIComponent(cookie)]) {
+    if (!token) continue;
+    try {
+      const { userId } = jwt.verify(String(token), JWT_SECRET);
+      const user = userId && (await User.findById(userId).select("role restaurantId status").lean());
+      if (user?.status === "active") return user;
+    } catch {
+      // Expired or wrong token: try the next one.
+    }
+  }
+  return null;
+}
 
 /**
  * Initializes Socket.io with the given HTTP server instance.
@@ -49,10 +69,18 @@ function initSocket(server) {
     // -------------------------------------------------------------
     // Restaurant Room: Joined by restaurant staff & admin dashboard
     // -------------------------------------------------------------
-    socket.on("join_restaurant", (restaurantId) => {
-      if (!restaurantId) return;
-      const room = `restaurant:${String(restaurantId)}`;
-      socket.join(room);
+    // Orders carry phone numbers and totals, so only that restaurant's own logins may listen.
+    socket.on("join_restaurant", async (restaurantId, reply) => {
+      const answer = typeof reply === "function" ? reply : () => {};
+      try {
+        const user = restaurantId ? await socketUser(socket) : null;
+        const allowed = user && (user.role === "super_admin" || String(user.restaurantId) === String(restaurantId));
+        if (allowed) socket.join(`restaurant:${String(restaurantId)}`);
+        answer({ joined: Boolean(allowed) });
+      } catch (error) {
+        console.error("join_restaurant failed:", error.message);
+        answer({ joined: false });
+      }
     });
 
     socket.on("leave_restaurant", (restaurantId) => {
@@ -107,7 +135,7 @@ function emitToRestaurant(restaurantId, event, data) {
  */
 function emitToTable(tableId, event, data) {
   if (!io || !tableId) return;
-  io.to(`table:${String(tableId)}`).emit(event, data);
+  io.to(`table:${String(tableId)}`).emit(event, publicPayload(data));
 }
 
 /**
@@ -119,7 +147,7 @@ function emitToTableAndRestaurant({ restaurantId, tableId, event, data }) {
     io.to(`restaurant:${String(restaurantId)}`).emit(event, data);
   }
   if (tableId) {
-    io.to(`table:${String(tableId)}`).emit(event, data);
+    io.to(`table:${String(tableId)}`).emit(event, publicPayload(data));
   }
 }
 

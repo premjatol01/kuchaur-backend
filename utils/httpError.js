@@ -1,3 +1,10 @@
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
 /** Throw from a service; `handle` turns it into a JSON reply. */
 function fail(status, message, code) {
   throw Object.assign(new Error(message), { status, code });
@@ -15,4 +22,4 @@ const handle = (fn) => async (req, res) => {
   }
 };
 
-module.exports = { fail, handle };
+module.exports = { HttpError, fail, handle };

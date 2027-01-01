@@ -3,6 +3,7 @@ const router = express.Router();
 
 const { protect } = require('../middleware/auth');
 const { roleGuard } = require('../middleware/roleGuard');
+const { requirePermission } = require('../middleware/permissionGuard');
 const { requireFeatureFor } = require('../middleware/featureGuard');
 
 const {
@@ -18,6 +19,8 @@ const {
 } = require('../controllers/restaurantTables');
 
 router.use(protect, roleGuard('restaurant_admin'), requireFeatureFor({ read: ['table_sessions', 'live_orders'], write: ['table_sessions'] }));
+const canManage = requirePermission('tables_manage');
+router.use((req, res, next) => (req.method === 'GET' ? next() : canManage(req, res, next)));
 
 // ⚠️ Specific routes MUST come before parameterised /:id routes
 

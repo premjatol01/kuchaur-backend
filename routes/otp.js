@@ -1,6 +1,8 @@
+const crypto = require('crypto');
 const express = require('express');
 const router = express.Router();
 const OtpVerification = require('../models/OtpVerification');
+const { signDinerToken } = require('../utils/dinerToken');
 const { sendWhatsAppOtp } = require('../services/whatsappOtpService');
 
 /**
@@ -34,7 +36,7 @@ router.post('/send', async (req, res) => {
     }
 
     // Generate secure 6-digit OTP
-    const generatedOtp = Math.floor(100000 + Math.random() * 900000).toString();
+    const generatedOtp = crypto.randomInt(100000, 1000000).toString();
 
     // 5-minute expiry
     const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
@@ -98,7 +100,7 @@ router.post('/verify', async (req, res) => {
 
     const record = await OtpVerification.findOne({ mobile: cleanMobile });
 
-    if (!record) {
+    if (!record || record.expiresAt < new Date()) {
       return res.status(400).json({
         success: false,
         message: 'OTP has expired or was not requested. Please request a new code.',
@@ -114,15 +116,9 @@ router.post('/verify', async (req, res) => {
       });
     }
 
-    // Verification check (allow dev bypass 123456 or 1234 in development / mock mode)
-    const isDevMode =
-      process.env.OTP_DEV_MODE === 'true' ||
-      process.env.NODE_ENV !== 'production' ||
-      process.env.WHATSAPP_ACCESS_TOKEN === 'mock' ||
-      !process.env.WHATSAPP_ACCESS_TOKEN;
-
-    const isDevBypass = isDevMode && (cleanCode === '123456' || cleanCode === '1234');
-    const isValid = record.otp === cleanCode || isDevBypass;
+    // The fixed test codes work only when OTP_DEV_MODE is switched on, and never in production.
+    const testCodes = process.env.OTP_DEV_MODE === 'true' && process.env.NODE_ENV !== 'production';
+    const isValid = record.otp === cleanCode || (testCodes && ['123456', '1234'].includes(cleanCode));
 
     if (!isValid) {
       record.attempts += 1;
@@ -147,6 +143,7 @@ router.post('/verify', async (req, res) => {
     return res.status(200).json({
       success: true,
       verified: true,
+      token: signDinerToken(cleanMobile),
       message: 'Mobile number verified successfully!',
     });
   } catch (error) {

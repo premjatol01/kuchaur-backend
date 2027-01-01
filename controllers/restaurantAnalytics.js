@@ -1,4 +1,6 @@
 const mongoose = require('mongoose');
+const { dayKey, startOfDay, addDays, hour } = require('../utils/istTime');
+const { moneyMoves, totals, byDay, byHour, byMethod } = require('../services/salesReport');
 const Order = require('../models/Order');
 const Session = require('../models/Session');
 const Table = require('../models/Table');
@@ -9,31 +11,16 @@ const Inquiry = require('../models/Inquiry');
 const Offer = require('../models/Offer');
 
 /**
- * Helper to build calendar day boundaries for the last N days
+ * The last N Indian calendar days, oldest first
  */
 function getLastNDays(numDays = 7) {
-  const days = [];
   const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  const today = new Date();
-
-  for (let i = numDays - 1; i >= 0; i--) {
-    const d = new Date(today);
-    d.setDate(today.getDate() - i);
-    d.setHours(0, 0, 0, 0);
-
-    const end = new Date(d);
-    end.setHours(23, 59, 59, 999);
-
-    days.push({
-      dateStr: d.toISOString().split('T')[0],
-      dayName: dayNames[d.getDay()],
-      shortDate: `${d.getDate()} ${monthNames[d.getMonth()]}`,
-      start: d,
-      end: end,
-    });
-  }
-  return days;
+  return Array.from({ length: numDays }, (_, i) => {
+    const key = dayKey(addDays(startOfDay(), i - numDays + 1));
+    const d = new Date(`${key}T00:00:00Z`);
+    return { key, dayName: dayNames[d.getUTCDay()], shortDate: `${d.getUTCDate()} ${monthNames[d.getUTCMonth()]}` };
+  });
 }
 
 /**
@@ -48,10 +35,8 @@ exports.getRestaurantAnalytics = async (req, res) => {
     }
 
     const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const startOfYesterday = new Date(startOfToday);
-    startOfYesterday.setDate(startOfYesterday.getDate() - 1);
-    const endOfYesterday = new Date(startOfToday.getTime() - 1);
+    const today = dayKey(now);
+    const yesterday = dayKey(addDays(now, -1));
 
     const last7Days = getLastNDays(7);
     const last30Days = getLastNDays(30);
@@ -71,7 +56,7 @@ exports.getRestaurantAnalytics = async (req, res) => {
         .populate('tableId', 'tableNo tableId number section')
         .sort({ createdAt: -1 })
         .lean(),
-      Session.find({ restaurantId })
+      Session.find({ restaurantId, mergedInto: null })
         .populate('tableId', 'tableNo tableId number capacity section')
         .populate('orderIds')
         .sort({ startedAt: -1 })
@@ -89,11 +74,18 @@ exports.getRestaurantAnalytics = async (req, res) => {
     // -----------------------------------------------------------------------
     // MODULE 1: ORDERS & REVENUE ANALYTICS
     // -----------------------------------------------------------------------
-    let todayRevenue = 0;
+    // Money comes from paid bills only. Orders are counted on the day they were placed.
+    const moves = moneyMoves(sessions);
+    const movesByDay = byDay(moves);
+    const dayTotals = (key) => totals(movesByDay.get(key) || []);
+    const todayMoney = dayTotals(today);
+    const todayRevenue = todayMoney.revenue;
+    const yesterdayRevenue = dayTotals(yesterday).revenue;
+    const allTimeRevenue = totals(moves).revenue;
+    const paidSessionIds = new Set(sessions.filter((s) => s.paymentStatus === 'successful').map((s) => String(s._id)));
+    const unpaidClosed = sessions.filter((s) => s.paymentStatus === 'unpaid');
     let todayOrdersCount = 0;
-    let yesterdayRevenue = 0;
     let yesterdayOrdersCount = 0;
-    let allTimeRevenue = 0;
     let pendingKotCount = 0;
     let qrOrdersCount = 0;
     let manualOrdersCount = 0;
@@ -103,9 +95,8 @@ exports.getRestaurantAnalytics = async (req, res) => {
     const dishSalesMap = {}; // name -> { name, quantity, revenue, price, category, isVegetarian }
 
     orders.forEach((o) => {
-      const orderDate = new Date(o.createdAt);
+      const orderDay = dayKey(o.createdAt);
       const isCancelled = o.status === 'cancelled';
-      const total = Number(o.total) || 0;
 
       // Status count
       if (orderStatusCounts[o.status] !== undefined) {
@@ -127,20 +118,12 @@ exports.getRestaurantAnalytics = async (req, res) => {
         pendingKotCount++;
       }
 
-      // Financials (exclude cancelled orders)
       if (!isCancelled) {
-        allTimeRevenue += total;
+        if (orderDay === today) todayOrdersCount++;
+        else if (orderDay === yesterday) yesterdayOrdersCount++;
 
-        if (orderDate >= startOfToday) {
-          todayRevenue += total;
-          todayOrdersCount++;
-        } else if (orderDate >= startOfYesterday && orderDate <= endOfYesterday) {
-          yesterdayRevenue += total;
-          yesterdayOrdersCount++;
-        }
-
-        // Aggregate dish sales from items
-        (o.items || []).forEach((item) => {
+        // Dish sales count once the bill is paid
+        (paidSessionIds.has(String(o.sessionId)) ? o.items || [] : []).forEach((item) => {
           if (item.status === 'cancelled') return;
           const netQty = Math.max(0, (Number(item.quantity) || 1) - (Number(item.cancelledQty) || 0));
           if (netQty <= 0) return;
@@ -167,35 +150,16 @@ exports.getRestaurantAnalytics = async (req, res) => {
 
     const allNonCancelledOrders = orders.filter((o) => o.status !== 'cancelled');
     const allTimeOrders = allNonCancelledOrders.length;
-    const todayAvgOrderValue = todayOrdersCount > 0 ? Math.round(todayRevenue / todayOrdersCount) : 0;
+    const todayAvgOrderValue = todayMoney.bills > 0 ? Math.round(todayRevenue / todayMoney.bills) : 0;
 
     // 7-Day & 30-Day Sales Velocity (Real Daily Data)
-    const salesTrends = last7Days.map((d) => {
-      const dayOrders = allNonCancelledOrders.filter((o) => {
-        const oDate = new Date(o.createdAt);
-        return oDate >= d.start && oDate <= d.end;
-      });
-      const dayRevenue = dayOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
-      return {
-        date: d.dayName,
-        shortDate: d.shortDate,
-        revenue: dayRevenue,
-        orders: dayOrders.length,
-      };
+    const ordersByDay = {};
+    allNonCancelledOrders.forEach((o) => {
+      const key = dayKey(o.createdAt);
+      ordersByDay[key] = (ordersByDay[key] || 0) + 1;
     });
-
-    const salesTrends30 = last30Days.map((d) => {
-      const dayOrders = allNonCancelledOrders.filter((o) => {
-        const oDate = new Date(o.createdAt);
-        return oDate >= d.start && oDate <= d.end;
-      });
-      const dayRevenue = dayOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
-      return {
-        date: d.shortDate,
-        revenue: dayRevenue,
-        orders: dayOrders.length,
-      };
-    });
+    const salesTrends = last7Days.map((d) => ({ date: d.dayName, shortDate: d.shortDate, revenue: dayTotals(d.key).revenue, orders: ordersByDay[d.key] || 0 }));
+    const salesTrends30 = last30Days.map((d) => ({ date: d.shortDate, revenue: dayTotals(d.key).revenue, orders: ordersByDay[d.key] || 0 }));
 
     // 24-Hour Dining Rush Distribution (Hourly Flow)
     const hourlyDistributionMap = {};
@@ -212,11 +176,11 @@ exports.getRestaurantAnalytics = async (req, res) => {
     });
 
     allNonCancelledOrders.forEach((o) => {
-      const h = new Date(o.createdAt).getHours();
-      if (hourlyDistributionMap[h]) {
-        hourlyDistributionMap[h].orders++;
-        hourlyDistributionMap[h].revenue += Number(o.total) || 0;
-      }
+      const slot = hourlyDistributionMap[hour(o.createdAt)];
+      if (slot) slot.orders++;
+    });
+    byHour(moves).forEach((rows, h) => {
+      if (hourlyDistributionMap[h]) hourlyDistributionMap[h].revenue = totals(rows).revenue;
     });
     const hourlyFlow = businessHours.map((h) => hourlyDistributionMap[h]);
 
@@ -278,7 +242,7 @@ exports.getRestaurantAnalytics = async (req, res) => {
         occupiedSeatCapacity += cap;
         sectionMap[secName].activeTables++;
 
-        if (session.billRequested || session.paymentStatus === 'pending' && (session.orderIds || []).length > 0) {
+        if (session.billRequested) {
           billedTablesCount++;
         } else {
           diningTablesCount++;
@@ -292,7 +256,7 @@ exports.getRestaurantAnalytics = async (req, res) => {
     const tableStatusBreakdown = [
       { name: 'Free (Available)', count: freeTablesCount, color: '#10b981' },
       { name: 'Dining (Occupied)', count: diningTablesCount, color: '#3b82f6' },
-      { name: 'Billed (Pay Pending)', count: billedTablesCount, color: '#f59e0b' },
+      { name: 'Bill requested', count: billedTablesCount, color: '#f59e0b' },
       { name: 'Inactive', count: inactiveTablesCount, color: '#6b7280' },
     ];
 
@@ -369,16 +333,10 @@ exports.getRestaurantAnalytics = async (req, res) => {
       other: { method: 'Other', count: 0, amount: 0, color: '#6b7280' },
     };
 
-    sessions.forEach((s) => {
-      const method = s.paymentMethod || 'cash';
-      const amt = Number(s.total) || 0;
-      if (paymentMap[method]) {
-        paymentMap[method].count++;
-        paymentMap[method].amount += amt;
-      } else {
-        paymentMap.other.count++;
-        paymentMap.other.amount += amt;
-      }
+    byMethod(moves).forEach((rows, method) => {
+      const slot = paymentMap[method] || paymentMap.other;
+      slot.count += rows.filter((m) => !m.refund).length;
+      slot.amount += totals(rows).revenue;
     });
 
     const paymentModesBreakdown = Object.values(paymentMap).filter((p) => p.count > 0 || p.amount > 0);
@@ -484,6 +442,11 @@ exports.getRestaurantAnalytics = async (req, res) => {
       data: {
         kpi: {
           todayRevenue,
+          todayBills: todayMoney.bills,
+          todayGst: todayMoney.gst,
+          todayDiscounts: todayMoney.discount,
+          todayRefunds: todayMoney.refunds,
+          unpaidClosedTotal: unpaidClosed.reduce((sum, s) => sum + (Number(s.total) || 0), 0),
           todayOrders: todayOrdersCount,
           todayAvgOrderValue,
           yesterdayRevenue,

@@ -80,6 +80,11 @@ const offerSchema = new mongoose.Schema({
     trim: true,
     maxlength: [50, 'Day of week cannot exceed 50 characters']
   },
+  // The Indian calendar day, as YYYY-MM-DD.
+  specificDate: {
+    type: String,
+    match: [/^\d{4}-\d{2}-\d{2}$/, 'Please select a valid date']
+  },
   menuItemId: { type: mongoose.Schema.Types.ObjectId, ref: 'MenuItem' },
   menuItemName: {
     type: String,

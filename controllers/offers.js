@@ -2,7 +2,14 @@ const path = require('path');
 const fs = require('fs');
 const mongoose = require('mongoose');
 const Offer = require('../models/Offer');
+const { evaluateAll, runningOffers } = require('../services/offerEngine');
+const { priceItems } = require('../services/orderPricing');
+const { findOpenSession, liveItems, priceTable } = require('../services/tableSession');
 const Order = require('../models/Order');
+const Table = require('../models/Table');
+const { cleanMobile, dinerMobile } = require('../utils/dinerToken');
+const { dayKey } = require('../utils/istTime');
+const escapeRegex = require('../utils/escapeRegex');
 const Restaurant = require('../models/Restaurant');
 
 const saveOfferBase64Image = (dataUrl, restaurantId) => {
@@ -24,6 +31,32 @@ const saveOfferBase64Image = (dataUrl, restaurantId) => {
   return `/uploads/offers/${filename}`;
 };
 
+/** The Indian calendar day of a date from the offer form, as YYYY-MM-DD. */
+const toDay = (value) => {
+  if (!value) return undefined;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(String(value))) return String(value);
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? undefined : dayKey(date);
+};
+
+/** What each kind of offer cannot work without. Used when creating and when editing. */
+function offerProblem(o) {
+  if (o.type === 'repeat_order') {
+    if (!(o.previousOrderAmount > 0)) return 'Previous order amount must be greater than 0';
+    if (!(o.repeatWithinDays > 0)) return 'Repeat within days must be greater than 0';
+  }
+  if (o.type === 'order_value' && !(o.minimumOrderAmount > 0)) return 'Minimum order amount must be greater than 0';
+  if (o.type === 'low_traffic') {
+    if (!['order_value', 'menu_item'].includes(o.promotionMode)) return 'Promotion mode must be order_value or menu_item';
+    if (!['day_of_week', 'specific_date'].includes(o.dayType)) return 'Day type must be day_of_week or specific_date';
+    if (o.dayType === 'day_of_week' && !o.dayOfWeek) return 'Please select a day of the week';
+    if (o.dayType === 'specific_date' && !o.specificDate) return 'Please select a specific date';
+    if (o.promotionMode === 'order_value' && !(o.minimumOrderAmount > 0)) return 'Minimum order amount must be greater than 0';
+    if (o.promotionMode === 'menu_item' && !o.menuItemId) return 'Please select a menu item';
+  }
+  return null;
+}
+
 // Helper to resolve Restaurant ID from either ObjectId or subdomain
 async function resolveRestaurant(identifier) {
   if (!identifier) return null;
@@ -33,7 +66,7 @@ async function resolveRestaurant(identifier) {
   }
   const cleanSubdomain = String(identifier).trim().toLowerCase();
   return await Restaurant.findOne({
-    'website.subdomain': { $regex: new RegExp(`^${cleanSubdomain}$`, 'i') }
+    'website.subdomain': { $regex: new RegExp(`^${escapeRegex(cleanSubdomain)}$`, 'i') }
   });
 }
 
@@ -219,7 +252,7 @@ exports.createOffer = async (req, res) => {
       promotionMode: type === 'low_traffic' ? promotionMode : undefined,
       dayType: type === 'low_traffic' ? dayType : undefined,
       dayOfWeek: type === 'low_traffic' && dayType === 'day_of_week' ? dayOfWeek : undefined,
-      specificDate: type === 'low_traffic' && dayType === 'specific_date' ? specificDate : undefined,
+      specificDate: type === 'low_traffic' && dayType === 'specific_date' ? toDay(specificDate) : undefined,
       menuItemId: type === 'low_traffic' && promotionMode === 'menu_item' && mongoose.Types.ObjectId.isValid(menuItemId)
         ? menuItemId
         : undefined,
@@ -324,13 +357,16 @@ exports.updateOffer = async (req, res) => {
       if (promotionMode !== undefined) offer.promotionMode = promotionMode;
       if (dayType !== undefined) offer.dayType = dayType;
       if (dayOfWeek !== undefined) offer.dayOfWeek = dayOfWeek;
-      if (specificDate !== undefined) offer.specificDate = specificDate;
+      if (specificDate !== undefined) offer.specificDate = toDay(specificDate);
       if (minimumOrderAmount !== undefined) offer.minimumOrderAmount = Number(minimumOrderAmount);
       if (menuItemId !== undefined) {
         offer.menuItemId = mongoose.Types.ObjectId.isValid(menuItemId) ? menuItemId : undefined;
       }
       if (menuItemName !== undefined) offer.menuItemName = menuItemName;
     }
+
+    const problem = offerProblem(offer);
+    if (problem) return res.status(400).json({ success: false, message: problem });
 
     const updated = await offer.save();
     res.status(200).json({ success: true, data: updated });
@@ -403,26 +439,7 @@ exports.getPublicOffers = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Restaurant not found' });
     }
 
-    const now = new Date();
-    const offers = await Offer.find({
-      restaurantId: restaurant._id,
-      status: 'active'
-    }).sort({ createdAt: -1 });
-
-    // Filter by validity date range
-    const validOffers = offers.filter((o) => {
-      if (o.validity?.endDate) {
-        const end = new Date(o.validity.endDate);
-        end.setHours(23, 59, 59, 999);
-        if (end < now) return false;
-      }
-      if (o.validity?.startDate) {
-        const start = new Date(o.validity.startDate);
-        start.setHours(0, 0, 0, 0);
-        if (start > now) return false;
-      }
-      return true;
-    });
+    const validOffers = await runningOffers(restaurant);
 
     res.status(200).json({ success: true, count: validOffers.length, data: validOffers });
   } catch (error) {
@@ -430,213 +447,49 @@ exports.getPublicOffers = async (req, res) => {
   }
 };
 
+/** Cart lines with menu prices. Lines that cannot be ordered are left out of the preview. */
+async function previewLines(restaurantId, items) {
+  const lines = await Promise.all(
+    (Array.isArray(items) ? items : []).slice(0, 100).map(({ price, ...item }) => priceItems(restaurantId, [item]).catch(() => []))
+  );
+  return lines.flat();
+}
+
 /**
  * POST /api/public/offers/check-eligibility
- * Evaluates active offers against customer mobile, current order total, and cart items
- * Body: { restaurantId, mobile, currentOrderTotal, items, tableId }
+ * Checks every running offer against the whole table: what is already ordered plus this cart.
+ * Body: { restaurantId, tableId, items, offerChoice: { mode, offerId } }
+ * The mobile number comes from the table's bill or the OTP token, never from the body.
  */
 exports.checkOfferEligibility = async (req, res) => {
   try {
-    const { restaurantId, mobile, currentOrderTotal = 0, items = [] } = req.body;
-
-    if (!restaurantId) {
-      return res.status(400).json({ success: false, message: 'restaurantId is required' });
-    }
-
+    const { restaurantId, tableId, items, offerChoice } = req.body;
+    if (!restaurantId) return res.status(400).json({ success: false, message: 'restaurantId is required' });
     const restaurant = await resolveRestaurant(restaurantId);
-    if (!restaurant) {
-      return res.status(404).json({ success: false, message: 'Restaurant not found' });
-    }
+    if (!restaurant) return res.status(404).json({ success: false, message: 'Restaurant not found' });
 
-    const now = new Date();
-    const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-    const currentDayName = dayNames[now.getDay()];
-    const currentDateStr = now.toISOString().split('T')[0];
+    const table = tableId && mongoose.isValidObjectId(tableId) ? await Table.findOne({ _id: tableId, restaurantId: restaurant._id }).select('_id').lean() : null;
+    const session = table ? await findOpenSession(restaurant._id, table._id) : null;
+    const [orders, cart] = await Promise.all([
+      session ? Order.find({ sessionId: session._id }) : [],
+      previewLines(restaurant._id, items),
+    ]);
 
-    // Fetch active offers
-    const offers = await Offer.find({
-      restaurantId: restaurant._id,
-      status: 'active'
-    }).sort({ createdAt: -1 });
+    const mobile = cleanMobile(session?.customerMobile) || dinerMobile(req);
+    // Before the first order the choice lives on the phone; after that it is saved on the table.
+    const choice = !session && ['auto', 'manual', 'removed'].includes(offerChoice?.mode) ? { mode: offerChoice.mode, offerId: offerChoice.offerId } : null;
+    const [{ rows, best }, tablePrice] = await Promise.all([
+      evaluateAll({ restaurant, session, mobile, items: [...liveItems(orders), ...cart] }),
+      priceTable({ restaurant, session, orders, extraItems: cart, mobile, choice }),
+    ]);
 
-    // Filter date-valid offers
-    const validOffers = offers.filter((o) => {
-      if (o.validity?.endDate) {
-        const end = new Date(o.validity.endDate);
-        end.setHours(23, 59, 59, 999);
-        if (end < now) return false;
-      }
-      if (o.validity?.startDate) {
-        const start = new Date(o.validity.startDate);
-        start.setHours(0, 0, 0, 0);
-        if (start > now) return false;
-      }
-      return true;
-    });
-
-    // Query past orders by customer's mobile number if provided
-    let pastOrders = [];
-    const cleanMobile = mobile ? String(mobile).replace(/\D/g, '').slice(-10) : null;
-    if (cleanMobile && cleanMobile.length === 10) {
-      pastOrders = await Order.find({
-        restaurantId: restaurant._id,
-        'customer.mobile': cleanMobile,
-        status: { $ne: 'cancelled' }
-      }).sort({ createdAt: -1 });
-    }
-
-    const cartTotal = Number(currentOrderTotal) || 0;
-
-    // Evaluate each offer
-    const evaluatedOffers = validOffers.map((offer) => {
-      const offerObj = offer.toObject();
-      let isEligible = false;
-      let eligibilityText = '';
-      let potentialDiscount = 0;
-
-      // 1. Repeat Order Offer
-      if (offer.type === 'repeat_order') {
-        const targetAmount = offer.previousOrderAmount || 0;
-        const windowDays = offer.repeatWithinDays || 7;
-
-        if (!cleanMobile) {
-          isEligible = false;
-          eligibilityText = 'Please verify your mobile number to unlock this repeat order offer.';
-        } else {
-          const cutoffDate = new Date(now.getTime() - windowDays * 24 * 60 * 60 * 1000);
-          const qualifyingOrder = pastOrders.find((ord) => {
-            const orderDate = new Date(ord.createdAt);
-            return orderDate >= cutoffDate && (ord.total || ord.subtotal || 0) >= targetAmount;
-          });
-
-          if (qualifyingOrder) {
-            isEligible = true;
-            eligibilityText = `You qualify based on your recent order above ₹${targetAmount}!`;
-          } else {
-            isEligible = false;
-            eligibilityText = `Requires a previous order over ₹${targetAmount} placed in the last ${windowDays} days.`;
-          }
-        }
-      }
-
-      // 2. Order Value Offer
-      else if (offer.type === 'order_value') {
-        const minAmount = offer.minimumOrderAmount || 0;
-        if (cartTotal >= minAmount) {
-          isEligible = true;
-          eligibilityText = 'You qualify based on your current order value!';
-        } else {
-          const diff = minAmount - cartTotal;
-          isEligible = false;
-          eligibilityText = `Add ₹${diff} more to your cart to qualify.`;
-        }
-      }
-
-      // 3. Low Traffic / Promotional Offer
-      else if (offer.type === 'low_traffic') {
-        let dayMatches = false;
-        if (offer.dayType === 'day_of_week') {
-          dayMatches = String(offer.dayOfWeek).toLowerCase() === currentDayName.toLowerCase();
-        } else if (offer.dayType === 'specific_date') {
-          const offerDateStr = offer.specificDate ? new Date(offer.specificDate).toISOString().split('T')[0] : '';
-          dayMatches = offerDateStr === currentDateStr;
-        }
-
-        if (!dayMatches) {
-          isEligible = false;
-          eligibilityText = offer.dayType === 'day_of_week'
-            ? `Valid only on ${offer.dayOfWeek}s.`
-            : `Valid only on ${offer.specificDate}.`;
-        } else {
-          // Day matches, now evaluate promotion mode
-          if (offer.promotionMode === 'order_value') {
-            const minAmount = offer.minimumOrderAmount || 0;
-            if (cartTotal >= minAmount) {
-              isEligible = true;
-              eligibilityText = `Eligible for ${offer.dayOfWeek || 'today'}'s special!`;
-            } else {
-              isEligible = false;
-              eligibilityText = `Add ₹${minAmount - cartTotal} more to qualify for today's special.`;
-            }
-          } else if (offer.promotionMode === 'menu_item') {
-            // Check if cart contains the target menuItemId or matching item
-            const hasItem = Array.isArray(items) && items.some((item) => {
-              const itemId = item.id || item.menuItemId || item._id;
-              const itemName = item.name || item.title;
-              return (
-                (offer.menuItemId && String(itemId) === String(offer.menuItemId)) ||
-                (offer.menuItemName && itemName && itemName.toLowerCase() === offer.menuItemName.toLowerCase())
-              );
-            });
-
-            if (hasItem) {
-              isEligible = true;
-              eligibilityText = `Eligible! Discount applies to ${offer.menuItemName || 'selected item'}.`;
-            } else {
-              isEligible = false;
-              eligibilityText = `Add ${offer.menuItemName || 'qualifying item'} to cart to unlock.`;
-            }
-          }
-        }
-      }
-
-      // Calculate potential discount based on cart spend or qualifying menu item spend
-      if (offer.type === 'low_traffic' && offer.promotionMode === 'menu_item') {
-        const matchingItem = Array.isArray(items) && items.find((item) => {
-          const itemId = item.id || item.menuItemId || item._id;
-          const itemName = item.name || item.title;
-          return (
-            (offer.menuItemId && String(itemId) === String(offer.menuItemId)) ||
-            (offer.menuItemName && itemName && itemName.toLowerCase() === offer.menuItemName.toLowerCase())
-          );
-        });
-        const itemSpend = matchingItem
-          ? (Number(matchingItem.price) || 0) * (Number(matchingItem.quantity) || 1)
-          : 0;
-
-        if (offer.benefit?.type === 'percentage') {
-          potentialDiscount = Math.round(((itemSpend * (offer.benefit.value || 0)) / 100) * 100) / 100;
-        } else {
-          potentialDiscount = Math.min(offer.benefit?.value || 0, itemSpend);
-        }
-      } else {
-        if (offer.benefit?.type === 'percentage') {
-          potentialDiscount = Math.round(((cartTotal * (offer.benefit.value || 0)) / 100) * 100) / 100;
-        } else {
-          // Flat discount
-          potentialDiscount = Math.min(offer.benefit?.value || 0, cartTotal);
-        }
-      }
-
-      // Requirement: Without phone number, offer cannot be eligible or applied!
-      if (!cleanMobile) {
-        isEligible = false;
-        eligibilityText = 'Please enter your mobile number to unlock and apply this offer.';
-      }
-
-      return {
-        ...offerObj,
-        isEligible,
-        eligibilityText,
-        potentialDiscount
-      };
-    });
-
-    // Identify best offer (highest potentialDiscount among valid offers)
-    let maxDiscount = 0;
-    evaluatedOffers.forEach((o) => {
-      if (o.potentialDiscount > maxDiscount) maxDiscount = o.potentialDiscount;
-    });
-
-    const finalOffers = evaluatedOffers.map((o) => ({
-      ...o,
-      isBestOffer: maxDiscount > 0 && o.potentialDiscount === maxDiscount,
+    const data = rows.map(({ offer, isEligible, eligibilityText, discount }) => ({
+      ...offer, isEligible, eligibilityText, potentialDiscount: discount,
+      isBestOffer: Boolean(best && String(best.offer._id) === String(offer._id)),
     }));
-
     res.status(200).json({
-      success: true,
-      count: finalOffers.length,
-      data: finalOffers
+      success: true, count: data.length, data,
+      preview: { ...tablePrice.amounts, offerDiscount: tablePrice.offerDiscount, appliedOffer: tablePrice.offer, offerMode: choice?.mode || session?.offerMode || 'auto' },
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message || 'Server error checking eligibility' });
