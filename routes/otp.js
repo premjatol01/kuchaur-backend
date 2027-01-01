@@ -116,8 +116,9 @@ router.post('/verify', async (req, res) => {
       });
     }
 
-    // The fixed test codes work only when OTP_DEV_MODE is switched on, and never in production.
-    const testCodes = process.env.OTP_DEV_MODE === 'true' && process.env.NODE_ENV !== 'production';
+    // The fixed demo codes work only while OTP_DEV_MODE=true. Keep it off once real guests use the site:
+    // in that mode anyone can verify any number.
+    const testCodes = process.env.OTP_DEV_MODE === 'true';
     const isValid = record.otp === cleanCode || (testCodes && ['123456', '1234'].includes(cleanCode));
 
     if (!isValid) {

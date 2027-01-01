@@ -4,6 +4,20 @@ const Restaurant = require('../models/Restaurant');
 const Table = require('../models/Table');
 const Customer = require('../models/Customer');
 const { emitToRestaurant } = require('../socket');
+const { findOpenSession } = require('../services/tableSession');
+const { cleanMobile: toMobile, dinerMobile } = require('../utils/dinerToken');
+
+/**
+ * Who is writing from this table: the phone's own verified number, or else the verified guest
+ * whose bill is open there, because one check covers everyone at the table.
+ */
+async function resolveGuest(req, restaurantId, tableId) {
+  const table = tableId && mongoose.isValidObjectId(tableId) ? await Table.findOne({ _id: tableId, restaurantId }) : null;
+  const session = table ? await findOpenSession(restaurantId, table._id) : null;
+  const own = dinerMobile(req);
+  const shared = session?.customerMobile && (session.mobileVerified || session.orderIds?.length) ? toMobile(session.customerMobile) : null;
+  return { table, session, own, mobile: own || shared };
+}
 
 // Helper to resolve restaurant by subdomain or ID
 async function resolveRestaurant(subdomain, restaurantId) {
@@ -35,9 +49,7 @@ exports.createPublicReview = async (req, res) => {
       restaurantId,
       tableId,
       tableName,
-      sessionId,
       customerName,
-      customerMobile,
       rating,
       comment
     } = req.body;
@@ -51,22 +63,6 @@ exports.createPublicReview = async (req, res) => {
       });
     }
 
-    // Validate mobile number
-    if (!customerMobile) {
-      return res.status(400).json({
-        success: false,
-        message: 'Mobile number is required to submit a review'
-      });
-    }
-
-    const cleanMobile = String(customerMobile).replace(/\D/g, '').slice(-10);
-    if (cleanMobile.length !== 10) {
-      return res.status(400).json({
-        success: false,
-        message: 'Please provide a valid 10-digit mobile number'
-      });
-    }
-
     // Resolve restaurant
     const restaurant = await resolveRestaurant(subdomain, restaurantId);
     if (!restaurant) {
@@ -76,53 +72,43 @@ exports.createPublicReview = async (req, res) => {
       });
     }
 
-    // Resolve table if tableId provided
-    let resolvedTable = null;
-    if (tableId && mongoose.isValidObjectId(tableId)) {
-      resolvedTable = await Table.findById(tableId);
+    const { table: resolvedTable, session, own, mobile: cleanMobile } = await resolveGuest(req, restaurant._id, tableId);
+    if (!cleanMobile) {
+      return res.status(403).json({
+        success: false,
+        errorType: 'MOBILE_NOT_VERIFIED',
+        message: 'Please verify your mobile number to submit your review.'
+      });
     }
 
-    const resolvedTableName =
-      tableName ||
-      resolvedTable?.tableNo ||
-      resolvedTable?.tableId ||
-      '';
+    const resolvedTableName = resolvedTable?.tableNo || resolvedTable?.tableId || String(tableName || '').slice(0, 50);
+    const typedName = String(customerName || '').trim().slice(0, 100);
+    const known = await Customer.findOne({ restaurantId: restaurant._id, mobile: cleanMobile }).select('name').lean();
+    const savedName = (toMobile(session?.customerMobile) === cleanMobile && session?.customerName) || known?.name || '';
+    const displayName = typedName || savedName || `User ${cleanMobile.slice(-4)}`;
 
-    const displayName = customerName && customerName.trim()
-      ? customerName.trim()
-      : `User ${cleanMobile.slice(-4)}`;
-
-    // Sync or update Customer in Customer collection
-    try {
-      await Customer.findOneAndUpdate(
-        { restaurantId: restaurant._id, mobile: cleanMobile },
+    // A friend on a shared number must not rename the guest who owns it.
+    if (own) {
+      await Customer.updateOne(
+        { restaurantId: restaurant._id, mobile: own },
         {
-          $setOnInsert: {
-            restaurantId: restaurant._id,
-            mobile: cleanMobile,
-            firstVisitAt: new Date()
-          },
-          $set: {
-            name: displayName,
-            lastVisitAt: new Date()
-          }
+          $setOnInsert: { firstVisitAt: new Date() },
+          $set: { lastVisitAt: new Date(), isVerified: true, ...(typedName ? { name: typedName } : {}) }
         },
-        { upsert: true, new: true }
-      );
-    } catch (custErr) {
-      console.warn('Customer upsert warning during review:', custErr.message);
+        { upsert: true }
+      ).catch((e) => console.warn('Customer not updated with the review:', e.message));
     }
 
     // Create review
     const review = new CustomerReview({
       restaurantId: restaurant._id,
-      tableId: resolvedTable ? resolvedTable._id : (tableId && mongoose.isValidObjectId(tableId) ? tableId : null),
+      tableId: resolvedTable?._id || null,
       tableName: resolvedTableName,
-      sessionId: sessionId && mongoose.isValidObjectId(sessionId) ? sessionId : null,
+      sessionId: session?._id || null,
       customerName: displayName,
       customerMobile: cleanMobile,
       rating: numRating,
-      comment: comment ? comment.trim() : '',
+      comment: String(comment || '').trim(),
       status: 'pending',
       submittedAt: new Date()
     });
@@ -149,7 +135,6 @@ exports.createPublicReview = async (req, res) => {
         id: review._id.toString(),
         _id: review._id.toString(),
         customerName: review.customerName,
-        customerMobile: review.customerMobile,
         rating: review.rating,
         comment: review.comment,
         submittedAt: review.submittedAt.toISOString(),
@@ -163,7 +148,7 @@ exports.createPublicReview = async (req, res) => {
 };
 
 // @route   GET /api/reviews/public/:subdomain
-// @desc    Get verified reviews for public display, plus the customer's own reviews if customerMobile is provided
+// @desc    Accepted reviews, plus this guest's own ones that still wait for approval. Never shows a number.
 // @access  Public
 exports.getPublicReviews = async (req, res) => {
   try {
@@ -173,26 +158,15 @@ exports.getPublicReviews = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Restaurant not found' });
     }
 
-    const rawMobile = req.query.customerMobile || '';
-    const cleanMobile = rawMobile ? String(rawMobile).replace(/\D/g, '').slice(-10) : '';
-
-    let reviewQuery;
-    if (cleanMobile && cleanMobile.length === 10) {
-      // Show all accepted (verified) reviews, PLUS any review submitted by this specific customer
-      reviewQuery = {
-        restaurantId: restaurant._id,
-        $or: [
-          { status: 'accepted' },
-          { customerMobile: cleanMobile }
-        ]
-      };
-    } else {
-      // Public / anonymous users only see accepted (verified) reviews
-      reviewQuery = {
-        restaurantId: restaurant._id,
-        status: 'accepted'
-      };
-    }
+    const { session, own } = await resolveGuest(req, restaurant._id, req.query.tableId);
+    const reviewQuery = {
+      restaurantId: restaurant._id,
+      $or: [
+        { status: 'accepted' },
+        ...(own ? [{ customerMobile: own }] : []),
+        ...(session ? [{ sessionId: session._id }] : [])
+      ]
+    };
 
     const reviews = await CustomerReview.find(reviewQuery)
       .sort({ submittedAt: -1 })
@@ -206,7 +180,6 @@ exports.getPublicReviews = async (req, res) => {
         rating: r.rating,
         comment: r.comment || '',
         status: r.status,
-        customerMobile: r.customerMobile,
         tableName: r.tableName || '',
         createdAt: r.submittedAt.toISOString()
       }))

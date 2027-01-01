@@ -215,6 +215,8 @@ async function mergeFavorites(session, customer) {
   await syncSessionAndCustomerFavorites(session, customer);
 }
 
+const readFavorites = (list) => (Array.isArray(list) ? list : []).map(String).filter((id) => mongoose.isValidObjectId(id)).slice(0, 200);
+
 const readChoice = (choice) => {
   if (!choice || !['auto', 'manual', 'removed'].includes(choice.mode)) return null;
   const offerId = choice.mode === 'manual' && mongoose.isValidObjectId(choice.offerId) ? choice.offerId : null;
@@ -301,7 +303,7 @@ exports.placePublicOrder = async (req, res) => {
     // Names and prices come from the menu, never from the phone.
     const lines = await priceItems(restaurant._id, items);
     const verified = dinerMobile(req);
-    const favorites = (Array.isArray(req.body.favorites) ? req.body.favorites : []).map(String).filter((id) => mongoose.isValidObjectId(id)).slice(0, 200);
+    const favorites = readFavorites(req.body.favorites);
     const choice = readChoice(req.body.offerChoice);
 
     let order = null;
@@ -329,7 +331,7 @@ exports.placePublicOrder = async (req, res) => {
       if (customer && !session.customerId) {
         await Session.updateOne({ _id: session._id }, { $set: { customerId: customer._id } });
       }
-      order = await addOrder({ session, items: lines, source: 'qr', customer: { mobile, customerId: customer?._id || null } });
+      order = await addOrder({ session, items: lines, source: 'qr', customer: { mobile, name: session.customerName || customer?.name || null, customerId: customer?._id || null } });
       if (order && customer) {
         await Customer.updateOne({ _id: customer._id }, { $set: { lastOrderAt: new Date() } });
         await mergeFavorites(await Session.findById(session._id), customer).catch((e) => console.warn('Favourites not merged:', e.message));
@@ -490,6 +492,14 @@ exports.syncCustomerToSession = async (req, res) => {
     const name = String(req.body.name || '').trim().slice(0, 100);
 
     let session = isPreview ? null : await findOpenSession(restaurant._id, table._id);
+    // Verified to order or for an offer: open the table now, so every phone there can order without its own code.
+    if (!session && !isPreview && req.body.openTable === true) {
+      const choice = readChoice(req.body.offerChoice);
+      session = await openSession(restaurant._id, table._id, {
+        customerMobile: mobile, mobileVerified: true, favorites: readFavorites(req.body.favorites),
+        ...(name ? { customerName: name } : {}), ...(choice ? { offerMode: choice.mode, offerId: choice.offerId } : {}),
+      });
+    }
     if (session && !hasOwner(session)) {
       session = await Session.findOneAndUpdate(
         { _id: session._id, status: 'active' },
@@ -498,12 +508,13 @@ exports.syncCustomerToSession = async (req, res) => {
       ) || session;
     }
     const owns = cleanMobile(session?.customerMobile) === mobile;
-    // Scanning alone is not a visit, so the customer record starts with the first order.
+    // The visit is counted with the first order.
     const customer = owns
-      ? await touchCustomer({ restaurantId: restaurant._id, mobile, name, sessionId: session._id, verified: true })
+      ? await touchCustomer({ restaurantId: restaurant._id, mobile, name, sessionId: session.orderIds?.length ? session._id : null, verified: true })
       : await Customer.findOne({ restaurantId: restaurant._id, mobile });
     if (owns) {
       if (!session.customerId) session.customerId = customer._id;
+      if (!session.customerName) session.customerName = name || customer.name || null;
       await mergeFavorites(session, customer);
       await session.save();
       // Orders the staff took before the guest gave a number belong to this guest too.

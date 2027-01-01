@@ -202,6 +202,51 @@ test('favourites and empty tables do not hold a session', async () => {
   assert.equal(ok.status, 201);
 });
 
+test('one check covers the table: orders and reviews need no second code', async () => {
+  const table = await newTable();
+  const owner1 = newPhone();
+  const review = (body = {}, diner) => api('POST', '/reviews/public', { diner, body: { subdomain: R.slug, tableId: String(table._id), rating: 5, comment: 'Nice', ...body } });
+  const refused = await review({ customerMobile: owner1 });
+  assert.deepEqual([refused.status, refused.errorType], [403, 'MOBILE_NOT_VERIFIED'], 'typing a number is not enough');
+
+  // Verifying for a review does not open a bill; verifying to order does.
+  const sync = (body) => api('POST', '/orders/public/session/sync-customer', { diner: owner1, body: { subdomain: R.slug, tableId: String(table._id), ...body } });
+  assert.equal((await sync({})).data.session, null);
+  const opened = await sync({ openTable: true, name: 'Asha', offerChoice: { mode: 'removed' } });
+  assert.equal(opened.data.session.hasVerifiedOwner, true);
+  assert.equal(opened.data.session.offerMode, 'removed');
+
+  const friend = await place(table, [line(M.naan)]);
+  assert.equal(friend.status, 201, friend.message);
+  const first = await Order.findOne({ tableId: table._id });
+  assert.deepEqual([first.customer.mobile, first.customer.name], [owner1, 'Asha']);
+  assert.equal((await Customer.findOne({ restaurantId: R.id, mobile: owner1 })).totalVisits, 1);
+
+  const shared = await review({ customerName: 'Ravi' });
+  assert.equal(shared.status, 201, shared.message);
+  assert.equal((await Customer.findOne({ restaurantId: R.id, mobile: owner1 })).name, 'Asha', 'a friend does not rename the guest');
+  assert.equal((await review()).data.customerName, 'Asha');
+  const seen = await api('GET', `/reviews/public/${R.slug}?tableId=${table._id}`);
+  assert.equal(seen.data.length, 2);
+  assert.ok(!JSON.stringify([seen, shared]).includes(owner1), 'no number in public replies');
+  assert.equal((await api('GET', `/reviews/public/${R.slug}?customerMobile=${owner1}`)).data.length, 0);
+});
+
+test('QR links: subdomain on localhost, path on free hosting', () => {
+  const { restaurantUrl } = require('../utils/siteUrl');
+  const saved = { ...process.env };
+  const url = (env) => { Object.assign(process.env, { BASE_DOMAIN: '', FRONTEND_URL: '', ROUTING_MODE: '', NODE_ENV: 'production' }, env); return restaurantUrl('cafe', '/menu/1'); };
+  assert.equal(url({ NODE_ENV: 'development' }), 'http://cafe.localhost:3000/menu/1');
+  assert.equal(url({ BASE_DOMAIN: 'localhost:3000', ROUTING_MODE: 'path' }), 'http://cafe.localhost:3000/menu/1');
+  assert.equal(url({ BASE_DOMAIN: '192.168.1.5:3000' }), 'http://192.168.1.5:3000/cafe/menu/1');
+  assert.equal(url({ BASE_DOMAIN: 'https://my-site.netlify.app/' }), 'https://my-site.netlify.app/cafe/menu/1');
+  assert.equal(url({ FRONTEND_URL: 'https://my-site.netlify.app' }), 'https://my-site.netlify.app/cafe/menu/1');
+  assert.equal(url({ BASE_DOMAIN: 'kuchaur.com' }), 'https://cafe.kuchaur.com/menu/1');
+  assert.equal(url({ BASE_DOMAIN: 'kuchaur.com', ROUTING_MODE: 'path' }), 'https://kuchaur.com/cafe/menu/1');
+  Object.keys(process.env).forEach((k) => { if (!(k in saved)) delete process.env[k]; });
+  Object.assign(process.env, saved);
+});
+
 test('moving a bill needs the verified owner; two bills of one guest join', async () => {
   const [a, b, c] = [await newTable(), await newTable(), await newTable()];
   const [guest, stranger] = [newPhone(), newPhone()];
